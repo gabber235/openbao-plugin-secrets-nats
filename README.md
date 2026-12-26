@@ -11,9 +11,21 @@ Otherwise, first read this guide on how to [get started with OpenBao](https://op
 
 To learn specifically about how plugins work, see documentation on [OpenBao plugins](https://openbao.org/docs/plugins/).
 
+## This fork
+
+This is a fork of [BonesOfGiants/openbao-plugin-secrets-nats](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats).
+It carries one change: revoking an OpenBao lease does not revoke the NATS user, unless
+`implicit_revocations_enabled` is set on [`nats/config`](docs/API.md#plugin-configuration).
+
+Clients such as the External Secrets Operator end their OpenBao session after reading a secret, which revokes the
+leases of that session. Upstream then revokes the NATS user, so the credentials stop working while they are in use.
+
+The Go module path stays the upstream one, which keeps upstream merges free of conflicts. Release image names follow
+the repository. The fork can go once upstream has a setting with the same effect.
+
 ## Usage
 
-Detailed [documentation](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/wiki) and [API reference](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/wiki/API) are available in the repository wiki.
+Detailed [documentation](docs/Home.md) and [API reference](docs/API.md) are in the `docs` directory.
 
 ### Quickstart
 
@@ -31,15 +43,15 @@ Create a configuration registering the plugin:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
+> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
 
 ```sh
 cat << EOF > openbao-config.hcl 
 plugin "secret" "nats" {
-    image = "ghcr.io/bonesofgiants/openbao-plugin-secrets-nats"
-    version = "v1.6.1"
+    image = "ghcr.io/gabber235/openbao-plugin-secrets-nats"
+    version = "v2.0.0"
     binary_name = "openbao-plugin-secrets-nats"
-    sha256sum = "85e5387b74f23516f0b0442a2d5d27614d30af69836438c8cf65f18f0a7d69d9"
+    sha256sum = "26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11"
 }
 
 plugin_directory = "$HOME/openbao_plugins" # or wherever it pleases
@@ -76,7 +88,7 @@ $ bao server -dev -config=openbao-config.hcl
 
 <!-- BEGIN CLI SAMPLE -->
 Download the appropriate binary for your platform from the 
-[release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
+[release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
 Place the downloaded and decompressed `openbao-plugin-secrets-nats` binary in the configured plugin directory.
 
 In a separate terminal, register the plugin with the following command:
@@ -85,12 +97,12 @@ In a separate terminal, register the plugin with the following command:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
+> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
 
 ```sh
 $ bao plugin register \
-    -version="v1.6.1" \
-    -sha256="85e5387b74f23516f0b0442a2d5d27614d30af69836438c8cf65f18f0a7d69d9" \ 
+    -version="v2.0.0" \
+    -sha256="26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11" \ 
     -command="openbao-plugin-secrets-nats" \
     nats
 Success! Registered plugin: nats

@@ -1,12 +1,12 @@
 NAME := openbao-plugin-secrets-nats
-IMAGE_NAME := ghcr.io/bonesofgiants/openbao-plugin-secrets-nats
+IMAGE_NAME := ghcr.io/gabber235/openbao-plugin-secrets-nats
 VERSION := v0.0.0
 GOOS := linux
 GOARCH := amd64
-REGISTRY := ghcr.io/bonesofgiants
+REGISTRY := ghcr.io/gabber235
 OUTPUT_DIR := bin
 RELEASE_DIR := release
-GITHUB_REPOSITORY := BonesOfGiants/openbao-plugin-secrets-nats
+GITHUB_REPOSITORY := gabber235/openbao-plugin-secrets-nats
 
 .PHONY: build
 build:
