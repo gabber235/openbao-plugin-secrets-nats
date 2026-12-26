@@ -33,7 +33,7 @@ func pathEphemeralUserCreds(b *backend) []*framework.Path {
 				},
 				"signing_key": {
 					Type:        framework.TypeString,
-					Description: "Specify the name of an account signing key to use when signing these credentials. If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key.",
+					Description: "Specify the name of an account signing key to use when signing these credentials. If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key. A different signing key must be listed in the user's `allowed_signing_keys`.",
 					Required:    false,
 				},
 				"ttl": {
@@ -127,51 +127,16 @@ func (b *backend) pathEphemeralUserCredsRead(ctx context.Context, req *logical.R
 
 	session := d.Get("session").(string)
 
-	ttl := time.Duration(0)
-	ttlRaw, ok := d.GetOk("ttl")
-	if ok {
-		ttl = time.Duration(ttlRaw.(int)) * time.Second
-	} else if user.CredsDefaultTtl > 0 {
-		ttl = user.CredsDefaultTtl
-	} else {
-		ttl = b.System().DefaultLeaseTTL()
-	}
-
-	var warnings []string
-	if user.CredsMaxTtl > 0 && ttl > user.CredsMaxTtl {
-		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than the user's creds_max_ttl of %s; capping accordingly", ttl.String(), user.CredsMaxTtl.String()))
-		ttl = user.CredsMaxTtl
-	}
-
-	maxTtl := b.System().MaxLeaseTTL()
-	if ttl > maxTtl {
-		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than OpenBao's max lease ttl %s; capping accordingly", ttl.String(), maxTtl.String()))
-		ttl = maxTtl
-	}
-
-	if ttl <= 0 {
-		ttl = maxTtl
-	}
+	ttl, warnings := b.resolveCredsTtl(d, user.CredsDefaultTtl, user.CredsMaxTtl)
 
 	var tags []string = nil
 	if tagsRaw, ok := d.GetOk("tags"); ok {
 		tags = tagsRaw.([]string)
 	}
 
-	signingKeyName := d.Get("signing_key").(string)
-
-	if signingKeyName == "" {
-		signingKeyName = user.DefaultSigningKey
-	}
-
-	if signingKeyName == "" {
-		account, err := b.Account(ctx, req.Storage, id.accountId())
-		if err != nil {
-			return nil, err
-		}
-		if account != nil {
-			signingKeyName = account.DefaultSigningKey
-		}
+	signingKeyName, err := b.resolveSigningKeyName(ctx, req.Storage, id.accountId(), d.Get("signing_key").(string), user.DefaultSigningKey, user.AllowedSigningKeys)
+	if err != nil {
+		return logical.ErrorResponse("failed to generate user creds: %s", err.Error()), nil
 	}
 
 	nbf := int64(0)
@@ -265,6 +230,7 @@ func (b *backend) pathEphemeralUserCredsRead(ctx context.Context, req *logical.R
 		resp.Data["signing_key"] = signingKeyName
 	}
 
+	resp.Warnings = append(resp.Warnings, warnings...)
 	resp.Warnings = append(resp.Warnings, enrichWarnings...)
 	resp.Warnings = append(resp.Warnings, result.warnings...)
 	resp.Secret.Renewable = false

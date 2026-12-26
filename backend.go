@@ -2,14 +2,17 @@ package natsbackend
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/abstractnats"
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/accountserver"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/accountserver"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/nats-io/jwt/v2"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -109,6 +112,11 @@ type backend struct {
 	accCacheLock       sync.RWMutex
 	accNkeyToNameCache operatorMap[nkeyToNameMap]
 
+	// writeLock serializes requests that modify storage. Handlers read,
+	// modify and write several entries (such as an account and its jwt), and
+	// storage without transactions gives no isolation between them.
+	writeLock sync.Mutex
+
 	// accountUpdateQueue *queue.PriorityQueue
 	// // queueCtx is the context for the account update queue
 	// queueCtx context.Context
@@ -139,8 +147,13 @@ func Backend() *backend {
 			LocalStorage: []string{
 				framework.WALPrefix,
 			},
+			// every path holding nkey seeds
 			SealWrapStorage: []string{
-				"operator-keys/",
+				operatorKeysPathPrefix,
+				operatorSigningKeysPathPrefix,
+				accountKeysPathPrefix,
+				accountSigningKeysPathPrefix,
+				userKeysPathPrefix,
 			},
 		},
 		Paths: framework.PathAppend(
@@ -209,6 +222,24 @@ func Backend() *backend {
 	return &b
 }
 
+// beginTx takes the write lock and starts a transaction on the request's
+// storage. The returned function rolls back an uncommitted transaction and
+// releases the lock; defer it in the handler.
+func (b *backend) beginTx(ctx context.Context, req *logical.Request) (func(), error) {
+	b.writeLock.Lock()
+
+	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	if err != nil {
+		b.writeLock.Unlock()
+		return nil, err
+	}
+
+	return func() {
+		txRollback()
+		b.writeLock.Unlock()
+	}, nil
+}
+
 func (b *backend) writeAccountToCache(id accountId, key string) {
 	b.accCacheLock.Lock()
 	defer b.accCacheLock.Unlock()
@@ -221,33 +252,25 @@ func (b *backend) writeAccountToCache(id accountId, key string) {
 	cache[key] = id.acc
 }
 
-func (b *backend) accountNameFromNkey(ctx context.Context, s logical.Storage, id operatorId, key string) (string, bool) {
+func (b *backend) cachedAccountName(id operatorId, key string) (string, bool) {
 	b.accCacheLock.RLock()
-	opCache, ok := b.accNkeyToNameCache[id.op]
-	if ok {
-		acc, ok := opCache[key]
-		if ok {
-			return acc, true
-		}
+	defer b.accCacheLock.RUnlock()
+
+	acc, ok := b.accNkeyToNameCache[id.op][key]
+	return acc, ok
+}
+
+func (b *backend) accountNameFromNkey(ctx context.Context, s logical.Storage, id operatorId, key string) (string, bool) {
+	if acc, ok := b.cachedAccountName(id, key); ok {
+		return acc, true
 	}
-	b.accCacheLock.RUnlock()
 
 	err := b.refreshNkeyCache(ctx, s, id)
 	if err != nil {
 		return "", false
 	}
 
-	b.accCacheLock.RLock()
-	opCache, ok = b.accNkeyToNameCache[id.op]
-	if ok {
-		acc, ok := opCache[key]
-		if ok {
-			return acc, true
-		}
-	}
-	b.accCacheLock.RUnlock()
-
-	return "", false
+	return b.cachedAccountName(id, key)
 }
 
 func (b *backend) refreshNkeyCache(ctx context.Context, s logical.Storage, id operatorId) error {
@@ -267,26 +290,70 @@ func (b *backend) refreshNkeyCache(ctx context.Context, s logical.Storage, id op
 	return nil
 }
 
+func (b *backend) evictAccountFromCache(id operatorId, key string) {
+	b.accCacheLock.Lock()
+	defer b.accCacheLock.Unlock()
+
+	delete(b.accNkeyToNameCache[id.op], key)
+}
+
 func (b *backend) accountJwtLookupFunc(id operatorId) accountserver.JwtLookupFunc {
 	return func(key string) (string, error) {
-		acc, ok := b.accountNameFromNkey(context.TODO(), b.s, id, key)
+		ctx := context.Background()
+
+		acc, ok := b.accountNameFromNkey(ctx, b.s, id, key)
 		if !ok {
 			return "", nil
 		}
 
-		jwt, err := b.Jwt(context.TODO(), b.s, id.accountId(acc))
+		// the cache is never invalidated on delete or rotation, so make sure
+		// the key still belongs to the account before answering
+		accId := id.accountId(acc)
+		nkey, err := b.Nkey(ctx, b.s, accId)
 		if err != nil {
 			return "", err
+		}
+		if nkey == nil {
+			b.evictAccountFromCache(id, key)
+			return "", nil
+		}
+		publicKey, err := nkey.publicKey()
+		if err != nil {
+			return "", err
+		}
+		if publicKey != key {
+			b.evictAccountFromCache(id, key)
+			return "", nil
+		}
+
+		jwt, err := b.Jwt(ctx, b.s, accId)
+		if err != nil {
+			return "", err
+		}
+		if jwt == nil {
+			return "", nil
 		}
 
 		return jwt.Token, nil
 	}
 }
 
-func (b *backend) putAccountServer(name string, srv *accountserver.AccountServer) {
+// putAccountServer caches srv for the operator and returns the server it replaced, if any.
+func (b *backend) putAccountServer(name string, srv *accountserver.AccountServer) *accountserver.AccountServer {
 	b.accServerLock.Lock()
 	defer b.accServerLock.Unlock()
+	old := b.accServerCache[name]
 	b.accServerCache[name] = srv
+	return old
+}
+
+// evictAccountServer removes srv from the cache, unless it has already been replaced.
+func (b *backend) evictAccountServer(name string, srv *accountserver.AccountServer) {
+	b.accServerLock.Lock()
+	defer b.accServerLock.Unlock()
+	if srv != nil && b.accServerCache[name] == srv {
+		delete(b.accServerCache, name)
+	}
 }
 
 func (b *backend) popAccountServer(name string) *accountserver.AccountServer {
@@ -297,6 +364,14 @@ func (b *backend) popAccountServer(name string) *accountserver.AccountServer {
 		delete(b.accServerCache, name)
 	}
 	return srv
+}
+
+// closeAccountServer removes the cached account server for the operator and closes its connection.
+func (b *backend) closeAccountServer(op string) {
+	srv := b.popAccountServer(op)
+	if srv != nil {
+		srv.CloseConnection()
+	}
 }
 
 func (b *backend) clearAccountServers() map[string]*accountserver.AccountServer {
@@ -398,12 +473,14 @@ func listPaged(
 
 func (b *backend) periodicFunc(ctx context.Context, req *logical.Request) error {
 	b.Logger().Trace("periodic: start")
-	txRollback, err := logical.StartTxStorage(ctx, req)
+
+	dirty, err := b.periodicPruneRevocations(ctx, req)
 	if err != nil {
 		return err
 	}
-	defer txRollback()
 
+	// network operations happen after the transaction has been committed, so
+	// that they see its writes and don't hold it open
 	for op, err := range listPaged(ctx, req.Storage, operatorsPathPrefix, DefaultPagingSize) {
 		if err != nil {
 			return err
@@ -414,17 +491,61 @@ func (b *backend) periodicFunc(ctx context.Context, req *logical.Request) error 
 		if _, err := b.startAccountServer(ctx, id.accountServerId(), false); err != nil {
 			b.Logger().Warn("periodic: failed to ensure account server", "error", err)
 		}
+	}
 
-		if err = b.periodicRefreshAccounts(ctx, req.Storage, id); err != nil {
+	for _, accId := range dirty.reissued {
+		if err := b.syncAccountUpdate(ctx, accId); err != nil {
+			b.Logger().Warn("periodic: failed to sync account", "operator", accId.op, "account", accId.acc, "error", err)
+		}
+	}
+
+	for accId, issueErr := range dirty.failed {
+		if err := b.updateAccountSyncStatus(ctx, b.s, accId, issueErr); err != nil {
+			b.Logger().Warn("periodic: failed to update account sync status", "operator", accId.op, "account", accId.acc, "error", err)
+		}
+	}
+
+	return nil
+}
+
+type periodicDirtyAccounts struct {
+	// accounts whose jwt was reissued
+	reissued []accountId
+	// accounts whose jwt could not be reissued
+	failed map[accountId]error
+}
+
+// periodicPruneRevocations deletes expired revocations and reissues the jwts
+// of the affected accounts in a single transaction.
+func (b *backend) periodicPruneRevocations(ctx context.Context, req *logical.Request) (*periodicDirtyAccounts, error) {
+	b.writeLock.Lock()
+	defer b.writeLock.Unlock()
+
+	txRollback, err := logical.StartTxStorage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer txRollback()
+
+	dirty := &periodicDirtyAccounts{
+		failed: map[accountId]error{},
+	}
+
+	for op, err := range listPaged(ctx, req.Storage, operatorsPathPrefix, DefaultPagingSize) {
+		if err != nil {
+			return nil, err
+		}
+
+		if err = b.periodicRefreshAccounts(ctx, req.Storage, OperatorId(op), dirty); err != nil {
 			b.Logger().Warn("periodic: failed to refresh accounts", "error", err)
 		}
 	}
 
 	if err := logical.EndTxStorage(ctx, req); err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
+	return dirty, nil
 }
 
 func (b *backend) periodicPruneAccountRevocations(ctx context.Context, storage logical.Storage, id accountId) (bool, error) {
@@ -501,6 +622,12 @@ func (b *backend) createAuthCallback(id accountServerId) (nats.Option, error) {
 									"_INBOX.*",
 								},
 							},
+							// lookup requests carry server reply subjects
+							// ($SYS._INBOX...), which the publish allow list doesn't
+							// cover; allow a single reply to each received request
+							Resp: &jwt.ResponsePermission{
+								MaxMsgs: 1,
+							},
 						},
 						Limits: jwt.Limits{
 							NatsLimits: jwt.NatsLimits{
@@ -564,10 +691,9 @@ func (b *backend) startAccountServer(ctx context.Context, id accountServerId, re
 	if err != nil {
 		return nil, err
 	}
-	if accountServer == nil {
-		return nil, nil
-	}
-	if accountServer.Suspended() {
+	if accountServer == nil || accountServer.Suspended() {
+		// make sure a connection from before the config was deleted or suspended is closed
+		b.closeAccountServer(id.op)
 		return nil, nil
 	}
 
@@ -578,35 +704,57 @@ func (b *backend) startAccountServer(ctx context.Context, id accountServerId, re
 	var syncErr error
 
 	if reconnect || srv == nil {
+		// set once the server exists, read by the closed handler
+		created := &atomic.Pointer[accountserver.AccountServer]{}
+
 		authCb, err := b.createAuthCallback(id)
 		if err != nil {
 			syncErr = fmt.Errorf("failed to create auth callback: %w", err)
 			goto update_status
 		}
 
-		nc, err := b.NatsConnectionFunc(
-			accountServer.Servers,
+		opts := []nats.Option{
 			nats.Name(accountServer.ClientName),
 			authCb,
-			nats.Timeout(accountServer.ConnectTimeout),
-			nats.ReconnectWait(accountServer.ReconnectWait),
-			nats.MaxReconnects(accountServer.MaxReconnects),
-			nats.DisconnectErrHandler(func(c *nats.Conn, err error) {
-				b.Logger().Trace("account server: disconnected from nats", "url", c.ConnectedUrl(), "error", err)
-				// invalidate cached conn
+		}
+		// unset values keep the nats.go defaults rather than disabling timeouts and reconnects
+		if accountServer.ConnectTimeout > 0 {
+			opts = append(opts, nats.Timeout(accountServer.ConnectTimeout))
+		}
+		if accountServer.ReconnectWait > 0 {
+			opts = append(opts, nats.ReconnectWait(accountServer.ReconnectWait))
+		}
+		if accountServer.MaxReconnects != 0 {
+			opts = append(opts, nats.MaxReconnects(accountServer.MaxReconnects))
+		}
+		if accountServer.TlsCaCert != "" {
+			pool, err := parseCaCertPool(accountServer.TlsCaCert)
+			if err != nil {
+				syncErr = fmt.Errorf("invalid tls_ca_cert: %w", err)
+				goto update_status
+			}
+			opts = append(opts, nats.Secure(&tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			}))
+		}
 
-				// todo maybe with a backoff if repeated disconnects in a short time?
-				b.startAccountServer(ctx, id, true)
+		opts = append(opts,
+			nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+				// nats.go reconnects on its own, and the auth callback re-reads the config
+				b.Logger().Debug("account server: disconnected from nats", "operator", id.op, "error", err)
 			}),
 			nats.ReconnectHandler(func(c *nats.Conn) {
-				b.Logger().Trace("account server: reconnected to nats server", "url", c.ConnectedUrl())
+				b.Logger().Debug("account server: reconnected to nats", "operator", id.op, "url", c.ConnectedUrl())
 			}),
-			nats.ClosedHandler(func(c *nats.Conn) {
-				b.Logger().Trace("account server: connection to nats server closed", "url", c.ConnectedUrl())
-				// invalidate cached conn
-				b.startAccountServer(ctx, id, true)
+			nats.ClosedHandler(func(_ *nats.Conn) {
+				b.Logger().Debug("account server: connection to nats closed", "operator", id.op)
+				// forget the closed connection; the next sync or periodic run connects again
+				b.evictAccountServer(id.op, created.Load())
 			}),
 		)
+
+		nc, err := b.NatsConnectionFunc(accountServer.Servers, opts...)
 		if err != nil {
 			syncErr = fmt.Errorf("failed to create nats connection: %w", err)
 			goto update_status
@@ -624,14 +772,14 @@ func (b *backend) startAccountServer(ctx context.Context, id accountServerId, re
 			nc,
 		)
 		if err != nil {
+			nc.Close()
 			syncErr = fmt.Errorf("failed to create account server: %w", err)
 			goto update_status
 		}
+		created.Store(newSrv)
 
-		b.putAccountServer(id.op, newSrv)
-
-		if srv != nil {
-			srv.CloseConnection()
+		if old := b.putAccountServer(id.op, newSrv); old != nil && old != newSrv {
+			old.CloseConnection()
 		}
 
 		srv = newSrv
@@ -682,15 +830,12 @@ func (b *backend) suspendAccountServer(ctx context.Context, s logical.Storage, i
 		}
 	}
 
-	srv := b.popAccountServer(id.op)
-	if srv != nil {
-		srv.CloseConnection()
-	}
+	b.closeAccountServer(id.op)
 
 	return nil
 }
 
-func (b *backend) periodicRefreshAccounts(ctx context.Context, s logical.Storage, opId operatorId) error {
+func (b *backend) periodicRefreshAccounts(ctx context.Context, s logical.Storage, opId operatorId, dirty *periodicDirtyAccounts) error {
 	for name, err := range listPaged(ctx, s, opId.accountsConfigPrefix(), DefaultPagingSize) {
 		if err != nil {
 			return err
@@ -709,20 +854,26 @@ func (b *backend) periodicRefreshAccounts(ctx context.Context, s logical.Storage
 			_, err := b.issueAndSaveAccountJWT(ctx, s, accId)
 			if err != nil {
 				b.Logger().Warn("failed to reissue account jwt", "operator", accId.op, "account", accId.acc, "error", err)
-				err = b.updateAccountSyncStatus(ctx, s, accId, err)
-				if err != nil {
-					return err
-				}
+				dirty.failed[accId] = err
 				continue
 			}
 
-			err = b.syncAccountUpdate(ctx, accId)
-			if err != nil {
-				return err
-			}
+			dirty.reissued = append(dirty.reissued, accId)
 		}
 	}
 	return nil
+}
+
+// syncAccountUpdates pushes the jwts of the given accounts, adding a warning
+// to resp for each one that could not be synced.
+func (b *backend) syncAccountUpdates(ctx context.Context, resp *logical.Response, ids []accountId) {
+	for _, accId := range ids {
+		err := b.syncAccountUpdate(ctx, accId)
+		if err != nil {
+			b.Logger().Warn("failed to sync account", "operator", accId.op, "account", accId.acc, "error", err)
+			resp.AddWarning(fmt.Sprintf("unable to sync jwt for account %q: %s", accId.acc, err))
+		}
+	}
 }
 
 type syncErrors map[string]error

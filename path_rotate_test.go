@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/abstractnats"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
 	"github.com/nats-io/jwt/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stretchr/testify/assert"
@@ -430,5 +430,54 @@ func TestBackend_User_Rotation(t *testing.T) {
 		// check account that it was not revoked
 		accJwt := ReadAccountJwt(t, userId.accountId())
 		assert.NotContains(t, accJwt.Revocations, oldNkey)
+	})
+}
+
+func TestBackend_User_Rotation_Sync(t *testing.T) {
+	t.Run("sync revocation on rotate", func(_t *testing.T) {
+		nats := abstractnats.NewMock(_t)
+		defer nats.AssertNoLingering(_t)
+		t := testBackendWithNats(_t, nats)
+
+		userId := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, userId, nil)
+
+		resp, err := WriteConfig(t, userId.operatorId().accountServerId(), map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		oldNkey := ReadPublicKey(t, userId)
+
+		var receivedJwt string
+		ExpectUpdateSync(t, nats, &receivedJwt)
+
+		resp, err = RotateKey(t, userId, nil)
+		RequireNoRespError(t, resp, err)
+
+		receivedClaims, err := jwt.DecodeAccountClaims(receivedJwt)
+		require.NoError(t, err)
+		assert.Contains(t, receivedClaims.Revocations, oldNkey)
+	})
+
+	t.Run("no sync without revoke", func(_t *testing.T) {
+		nats := abstractnats.NewMock(_t)
+		defer nats.AssertNoLingering(_t)
+		t := testBackendWithNats(_t, nats)
+
+		userId := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, userId, nil)
+
+		resp, err := WriteConfig(t, userId.operatorId().accountServerId(), map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		resp, err = RotateKey(t, userId, map[string]any{"revoke": false})
+		RequireNoRespError(t, resp, err)
 	})
 }

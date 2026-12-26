@@ -1,20 +1,30 @@
 NAME := openbao-plugin-secrets-nats
-IMAGE_NAME := ghcr.io/gabber235/openbao-plugin-secrets-nats
+IMAGE_NAME := ghcr.io/bonesofgiants/openbao-plugin-secrets-nats
 VERSION := v0.0.0
 GOOS := linux
 GOARCH := amd64
-REGISTRY := ghcr.io/gabber235
+REGISTRY := ghcr.io/bonesofgiants
 OUTPUT_DIR := bin
 RELEASE_DIR := release
-GITHUB_REPOSITORY := gabber235/openbao-plugin-secrets-nats
+GITHUB_REPOSITORY := BonesOfGiants/openbao-plugin-secrets-nats
 
 .PHONY: build
 build:
 	@GOOS=$(GOOS) GOARCH=$(GOARCH) CGO_ENABLED=0 \
 		go build \
 		-o $(OUTPUT_DIR)/$(NAME)-$(GOOS)-$(GOARCH) \
-		-ldflags '-s -w -X github.com/gabber235/openbao-plugin-secrets-nats.PluginVersion=$(VERSION)' ./cmd
+		-ldflags '-s -w -X github.com/bonesofgiants/openbao-plugin-secrets-nats.PluginVersion=$(VERSION)' ./cmd
 	
+.PHONY: test
+test:
+	@go test ./...
+
+# runs the plugin against an embedded nats server; the integration module
+# keeps the server's dependencies out of the plugin's vendor directory
+.PHONY: test-integration
+test-integration:
+	@cd integration && go test -count=1 ./...
+
 .PHONY: package
 package:
 	@mkdir -p $(RELEASE_DIR)

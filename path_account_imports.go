@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/nats-io/jwt/v2"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -204,7 +203,7 @@ func (b *backend) AccountImport(ctx context.Context, s logical.Storage, id accou
 }
 
 func (b *backend) pathAccountImportCreateUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +256,7 @@ func (b *backend) pathAccountImportCreateUpdate(ctx context.Context, req *logica
 
 				_, _, err := updateImportParams(importRaw, imp)
 				if err != nil {
-					return logical.ErrorResponse("import[%d]: %w", i, err), nil
+					return logical.ErrorResponse("import[%d]: %s", i, err), nil
 				}
 
 				var importDirty bool
@@ -284,7 +283,7 @@ func (b *backend) pathAccountImportCreateUpdate(ctx context.Context, req *logica
 
 		hasParams, importDirty, err := updateImportParams(d.Raw, imp)
 		if err != nil {
-			return logical.ErrorResponse("import[0]: %w", err), nil
+			return logical.ErrorResponse("import[0]: %s", err), nil
 		}
 
 		if hasParams {
@@ -426,7 +425,7 @@ func (b *backend) pathAccountImportList(ctx context.Context, req *logical.Reques
 }
 
 func (b *backend) pathAccountImportDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +506,7 @@ func updateImportParams(params map[string]any, imp *jwt.Import) (bool, bool, err
 		hasParams = true
 		subject, ok := subjectRaw.(string)
 		if !ok {
-			return false, false, fmt.Errorf("subject must be a string, got %T", params["account"])
+			return false, false, fmt.Errorf("subject must be a string, got %T", params["subject"])
 		}
 		sub := jwt.Subject(subject)
 		dirty = dirty || (sub != imp.Subject)
@@ -570,18 +569,18 @@ func updateImportParams(params map[string]any, imp *jwt.Import) (bool, bool, err
 		if !ok {
 			return false, false, fmt.Errorf("share must be a bool, got %T", params["share"])
 		}
-		imp.Share = share
 		dirty = dirty || (share != imp.Share)
+		imp.Share = share
 	}
 
 	if allowTraceRaw, ok := params["allow_trace"]; ok {
 		hasParams = true
 		allowTrace, ok := allowTraceRaw.(bool)
 		if !ok {
-			return false, false, fmt.Errorf("share must be a bool, got %T", params["share"])
+			return false, false, fmt.Errorf("allow_trace must be a bool, got %T", params["allow_trace"])
 		}
-		imp.AllowTrace = allowTrace
 		dirty = dirty || (allowTrace != imp.AllowTrace)
+		imp.AllowTrace = allowTrace
 	}
 
 	return hasParams, dirty, nil

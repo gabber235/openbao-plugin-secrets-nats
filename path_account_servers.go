@@ -2,13 +2,13 @@ package natsbackend
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
 	"time"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
@@ -27,6 +27,9 @@ type accountServerEntry struct {
 	ReconnectWait  time.Duration `json:"reconnect_wait"`
 
 	ClientName string `json:"client_name"`
+
+	// PEM encoded CA certificates used to verify the NATS servers
+	TlsCaCert string `json:"tls_ca_cert,omitempty"`
 
 	// Whether to disable account lookup request support
 	DisableAccountLookup bool `json:"disable_lookups"`
@@ -119,12 +122,17 @@ func pathConfigAccountServer(b *backend) []*framework.Path {
 				},
 				"max_reconnects": {
 					Type:        framework.TypeInt,
-					Description: "Maximum reconnects for the NATS connection. If not set or set to 0, the default NATS value will be used.",
+					Description: "Maximum reconnects for the NATS connection. If not set or set to 0, the default NATS value will be used. A negative value reconnects indefinitely.",
 					Required:    false,
 				},
 				"reconnect_wait": {
 					Type:        framework.TypeDurationSecond,
 					Description: "Reconnect wait for the NATS connection, specified in seconds or as a Go duration format string, e.g. `\"1h\"`. If not set or set to 0, the default NATS value will be used.",
+					Required:    false,
+				},
+				"tls_ca_cert": {
+					Type:        framework.TypeString,
+					Description: "PEM encoded CA certificate(s) used to verify the NATS servers. When set, the connection requires TLS. If not set, TLS is only used if the server URLs or the servers require it, verified against the system roots.",
 					Required:    false,
 				},
 				"client_name": {
@@ -194,6 +202,10 @@ func pathConfigAccountServer(b *backend) []*framework.Path {
 									Type:        framework.TypeDurationSecond,
 									Description: "Reconnect wait for the NATS connection in seconds.",
 									Required:    false,
+								},
+								"tls_ca_cert": {
+									Type:        framework.TypeString,
+									Description: "PEM encoded CA certificate(s) used to verify the NATS servers.",
 								},
 								"client_name": {
 									Type:        framework.TypeString,
@@ -277,7 +289,7 @@ func NewAccountServer(id accountServerId) *accountServerEntry {
 }
 
 func (b *backend) pathAccountServerCreateUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +332,9 @@ func (b *backend) pathAccountServerCreateUpdate(ctx context.Context, req *logica
 	}
 
 	if serversRaw, ok := d.GetOk("servers"); ok {
-		sync.Servers = serversRaw.([]string)
+		servers := serversRaw.([]string)
+		syncDirty = syncDirty || !slices.Equal(sync.Servers, servers)
+		sync.Servers = servers
 	}
 
 	if len(sync.Servers) == 0 {
@@ -357,6 +371,17 @@ func (b *backend) pathAccountServerCreateUpdate(ctx context.Context, req *logica
 	if disableAccountDelete, ok := d.GetOk("disable_deletes"); ok {
 		syncDirty = syncDirty || (sync.DisableAccountDelete != disableAccountDelete)
 		sync.DisableAccountDelete = disableAccountDelete.(bool)
+	}
+
+	if tlsCaCertRaw, ok := d.GetOk("tls_ca_cert"); ok {
+		tlsCaCert := tlsCaCertRaw.(string)
+		if tlsCaCert != "" {
+			if _, err := parseCaCertPool(tlsCaCert); err != nil {
+				return logical.ErrorResponse("invalid tls_ca_cert: %s", err.Error()), nil
+			}
+		}
+		syncDirty = syncDirty || (sync.TlsCaCert != tlsCaCert)
+		sync.TlsCaCert = tlsCaCert
 	}
 
 	oldSyncUserName := sync.ClientName
@@ -403,9 +428,6 @@ func (b *backend) pathAccountServerCreateUpdate(ctx context.Context, req *logica
 		return nil, err
 	}
 
-	// todo investigate sync having issues when servers are changed
-	// especially changing from a broken to a working server url
-	// it feels like the sync is getting stuck
 	if syncNow && syncDirty && !sync.Suspended() {
 		// attempt an immediate sync
 		syncErrs, err := b.syncOperatorAccounts(ctx, req.Storage, operator.operatorId)
@@ -464,6 +486,10 @@ func (b *backend) pathAccountServerRead(ctx context.Context, req *logical.Reques
 		data["reconnect_wait"] = int(sync.ReconnectWait.Seconds())
 	}
 
+	if sync.TlsCaCert != "" {
+		data["tls_ca_cert"] = sync.TlsCaCert
+	}
+
 	if sync.DisableAccountLookup {
 		data["disable_lookups"] = sync.DisableAccountLookup
 	}
@@ -504,13 +530,15 @@ func (b *backend) pathAccountServerList(ctx context.Context, req *logical.Reques
 }
 
 func (b *backend) pathAccountServerDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	defer txRollback()
 
-	err = req.Storage.Delete(ctx, AccountServerIdField(d).configPath())
+	id := AccountServerIdField(d)
+
+	err = req.Storage.Delete(ctx, id.configPath())
 	if err != nil {
 		return nil, err
 	}
@@ -519,5 +547,16 @@ func (b *backend) pathAccountServerDelete(ctx context.Context, req *logical.Requ
 		return nil, err
 	}
 
+	b.closeAccountServer(id.op)
+
 	return nil, nil
+}
+
+// parseCaCertPool parses one or more PEM encoded CA certificates.
+func parseCaCertPool(pemCerts string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(pemCerts)) {
+		return nil, fmt.Errorf("no valid PEM encoded certificates found")
+	}
+	return pool, nil
 }

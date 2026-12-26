@@ -6,7 +6,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/abstractnats"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
 	"github.com/nats-io/jwt/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stretchr/testify/assert"
@@ -72,6 +72,15 @@ func TestBackend_User_Config(t *testing.T) {
 			},
 			expected: map[string]any{
 				"default_signing_key": "sk1",
+			},
+		},
+		{
+			name: "allowed signing keys",
+			data: map[string]any{
+				"allowed_signing_keys": "sk2,sk3",
+			},
+			expected: map[string]any{
+				"allowed_signing_keys": []string{"sk2", "sk3"},
 			},
 		},
 		{
@@ -377,5 +386,43 @@ func TestBackend_User_Delete(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Contains(t, accClaims.Revocations, userPublicKey)
+	})
+}
+
+func TestBackend_User_InvalidClaimsNotStored(t *testing.T) {
+	invalidClaims := map[string]any{
+		"src": []string{"not-a-cidr"},
+	}
+
+	t.Run("new user", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestAccount(t, id.accountId(), nil)
+
+		resp, err := WriteConfig(t, id, map[string]any{"claims": invalidClaims})
+		require.NoError(t, err)
+		require.True(t, resp.IsError())
+
+		resp, err = ReadConfig(t, id)
+		RequireNoRespError(t, resp, err)
+		assert.Nil(t, resp, "user should not have been created")
+	})
+
+	t.Run("existing user", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, id, map[string]any{
+			"claims": map[string]any{"tags": []string{"tag1"}},
+		})
+
+		resp, err := WriteConfig(t, id, map[string]any{"claims": invalidClaims})
+		require.NoError(t, err)
+		require.True(t, resp.IsError())
+
+		resp, err = ReadConfig(t, id)
+		RequireNoRespError(t, resp, err)
+		assert.Equal(t, map[string]any{"tags": []any{"tag1"}}, resp.Data["claims"])
 	})
 }

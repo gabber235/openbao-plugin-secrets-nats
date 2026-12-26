@@ -631,7 +631,7 @@ The plugin exposes global configuration at `nats/config`.
 bao write nats/config implicit_revocations_enabled=false
 ```
 
-`implicit_revocations_enabled` controls whether revoking an OpenBao lease for `nats/creds/...` creates a NATS account revocation for the user's public key. It defaults to `false`, so normal lease cleanup or ESO refreshes will not revoke the NATS user. Set it to `true` to restore the previous behavior.
+`implicit_revocations_enabled` controls whether revoking an OpenBao lease for `nats/creds/...` or `nats/ephemeral-creds/...` creates a NATS account revocation for the user's public key. It defaults to `false`, so normal lease cleanup or ESO refreshes will not revoke the NATS user. Set it to `true` to restore the previous behavior.
 
 Explicit revocations are unaffected by this setting. The `nats/revocations/...` endpoint, user `revoke_on_delete`, and `rotate-user` with `revoke=true` still create account revocations.
 
@@ -663,6 +663,9 @@ Upon deleting a user, if the user has `revoke_on_delete` enabled, a revocation w
 TTL equal to the maximum possible TTL of the user.
 
 ### Revoking ephemeral user credentials
+
+Revoking ephemeral credentials through their lease only works with `implicit_revocations_enabled=true`, see
+[Configuring implicit lease revocations](#configuring-implicit-lease-revocations).
 
 As ephemeral users don't have a fixed identity, it's not possible to fetch identity keys for an ephemeral user
 to revoke them using the account revocation feature directly. Instead, the ephemeral user can be revoked using the

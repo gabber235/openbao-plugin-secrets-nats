@@ -8,7 +8,6 @@ import (
 	"iter"
 	"net/http"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
 
@@ -519,7 +518,7 @@ func (b *backend) pathOperatorNkeyRead(ctx context.Context, req *logical.Request
 // operator-signing-key
 
 func (b *backend) pathOperatorSigningNkeyCreateUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -561,6 +560,7 @@ func (b *backend) pathOperatorSigningNkeyCreateUpdate(ctx context.Context, req *
 		}
 	}
 
+	updatedAccounts := []accountId{}
 	if newNkey {
 		operator, err := b.Operator(ctx, req.Storage, id.operatorId())
 		if err != nil {
@@ -588,6 +588,8 @@ func (b *backend) pathOperatorSigningNkeyCreateUpdate(ctx context.Context, req *
 				for _, v := range warnings {
 					resp.AddWarning(v)
 				}
+
+				updatedAccounts = append(updatedAccounts, account.accountId)
 			}
 		}
 	}
@@ -595,6 +597,10 @@ func (b *backend) pathOperatorSigningNkeyCreateUpdate(ctx context.Context, req *
 	if err := logical.EndTxStorage(ctx, req); err != nil {
 		return nil, err
 	}
+
+	// the servers accept these jwts once they trust the new signing key
+	// through an updated operator jwt
+	b.syncAccountUpdates(ctx, resp, updatedAccounts)
 
 	return resp, nil
 }
@@ -621,7 +627,7 @@ func (b *backend) pathOperatorSigningNkeyExistenceCheck(ctx context.Context, req
 }
 
 func (b *backend) pathOperatorSigningNkeyDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -689,16 +695,7 @@ func (b *backend) pathOperatorSigningNkeyDelete(ctx context.Context, req *logica
 		return nil, err
 	}
 
-	if len(updatedAccounts) > 0 {
-		for _, accId := range updatedAccounts {
-			// todo refetching op sync every time
-			err := b.syncAccountUpdate(ctx, accId)
-			if err != nil {
-				b.Logger().Warn("failed to sync account", "operator", accId.op, "account", accId.acc, "error", err)
-				resp.AddWarning(fmt.Sprintf("unable to sync jwt for account %q: %s", accId.acc, err))
-			}
-		}
-	}
+	b.syncAccountUpdates(ctx, resp, updatedAccounts)
 
 	return resp, nil
 }
@@ -761,13 +758,23 @@ func (b *backend) pathAccountNkeyRead(ctx context.Context, req *logical.Request,
 // account-signing-key
 
 func (b *backend) pathAccountSigningNkeyCreateUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	defer txRollback()
 
 	id := AccountSigningKeyIdField(d)
+
+	// a signing key stored ahead of its account would be trusted by any
+	// account later created with that name
+	accExists, err := b.accountExists(ctx, req.Storage, id.accountId())
+	if err != nil {
+		return nil, err
+	}
+	if !accExists {
+		return logical.ErrorResponse("account %q does not exist", id.acc), nil
+	}
 
 	jwtDirty := false
 	nkey, err := b.Nkey(ctx, req.Storage, id)
@@ -860,7 +867,7 @@ func (b *backend) pathAccountSigningNkeyRead(ctx context.Context, req *logical.R
 			resp.Data["permission_template"] = nkey.UserScope.Template
 		}
 		if nkey.UserScope.Description != "" {
-			resp.Data["description"] = nkey.UserScope.Template
+			resp.Data["description"] = nkey.UserScope.Description
 		}
 	}
 
@@ -877,7 +884,7 @@ func (b *backend) pathAccountSigningNkeyExistenceCheck(ctx context.Context, req 
 }
 
 func (b *backend) pathAccountSigningNkeyDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -912,6 +919,13 @@ func (b *backend) pathAccountSigningNkeyDelete(ctx context.Context, req *logical
 
 	if err := logical.EndTxStorage(ctx, req); err != nil {
 		return nil, err
+	}
+
+	// the servers keep trusting the deleted key until they receive the new jwt
+	err = b.syncAccountUpdate(ctx, id.accountId())
+	if err != nil {
+		b.Logger().Warn("failed to sync account", "operator", id.op, "account", id.acc, "error", err)
+		resp.AddWarning(fmt.Sprintf("unable to sync jwt for account %q: %s", id.acc, err))
 	}
 
 	return resp, nil

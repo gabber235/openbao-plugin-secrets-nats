@@ -13,7 +13,7 @@ To learn specifically about how plugins work, see documentation on [OpenBao plug
 
 ## Usage
 
-Detailed [documentation](https://github.com/gabber235/openbao-plugin-secrets-nats/wiki) and [API reference](https://github.com/gabber235/openbao-plugin-secrets-nats/wiki/API) are available in the repository wiki.
+Detailed [documentation](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/wiki) and [API reference](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/wiki/API) are available in the repository wiki.
 
 ### Quickstart
 
@@ -31,15 +31,15 @@ Create a configuration registering the plugin:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+> on the [release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
 
 ```sh
 cat << EOF > openbao-config.hcl 
 plugin "secret" "nats" {
-    image = "ghcr.io/gabber235/openbao-plugin-secrets-nats"
-    version = "v2.0.0"
+    image = "ghcr.io/bonesofgiants/openbao-plugin-secrets-nats"
+    version = "v1.6.1"
     binary_name = "openbao-plugin-secrets-nats"
-    sha256sum = "26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11"
+    sha256sum = "85e5387b74f23516f0b0442a2d5d27614d30af69836438c8cf65f18f0a7d69d9"
 }
 
 plugin_directory = "$HOME/openbao_plugins" # or wherever it pleases
@@ -76,7 +76,7 @@ $ bao server -dev -config=openbao-config.hcl
 
 <!-- BEGIN CLI SAMPLE -->
 Download the appropriate binary for your platform from the 
-[release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+[release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
 Place the downloaded and decompressed `openbao-plugin-secrets-nats` binary in the configured plugin directory.
 
 In a separate terminal, register the plugin with the following command:
@@ -85,12 +85,12 @@ In a separate terminal, register the plugin with the following command:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+> on the [release page](https://github.com/BonesOfGiants/openbao-plugin-secrets-nats/releases/tag/v1.6.1).
 
 ```sh
 $ bao plugin register \
-    -version="v2.0.0" \
-    -sha256="26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11" \ 
+    -version="v1.6.1" \
+    -sha256="85e5387b74f23516f0b0442a2d5d27614d30af69836438c8cf65f18f0a7d69d9" \ 
     -command="openbao-plugin-secrets-nats" \
     nats
 Success! Registered plugin: nats
@@ -201,6 +201,13 @@ $ nats --server=0.0.0.0:4222 --creds=./user.creds pub events.hello 'Hello!'
 ```
 
 <!-- todo: create developer guide -->
+
+## Development
+
+Run the unit tests with `make test`. `make test-integration` runs the
+plugin against an embedded NATS server, from the separate `integration`
+module so the server's dependencies stay out of the plugin's vendor
+directory. Set `NATS_IT_DEBUG=1` to see the plugin and server logs.
 
 ## Acknowledgements
 
