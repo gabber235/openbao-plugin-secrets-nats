@@ -6,6 +6,7 @@ package framework
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
@@ -154,7 +155,7 @@ func (p *PathMap) pathStruct(ctx context.Context, s logical.Storage, k string) (
 }
 
 // Get reads a value out of the mapping
-func (p *PathMap) Get(ctx context.Context, s logical.Storage, k string) (map[string]interface{}, error) {
+func (p *PathMap) Get(ctx context.Context, s logical.Storage, k string) (map[string]any, error) {
 	ps, err := p.pathStruct(ctx, s, k)
 	if err != nil {
 		return nil, err
@@ -163,7 +164,7 @@ func (p *PathMap) Get(ctx context.Context, s logical.Storage, k string) (map[str
 }
 
 // Put writes a value into the mapping
-func (p *PathMap) Put(ctx context.Context, s logical.Storage, k string, v map[string]interface{}) error {
+func (p *PathMap) Put(ctx context.Context, s logical.Storage, k string, v map[string]any) error {
 	ps, err := p.pathStruct(ctx, s, k)
 	if err != nil {
 		return err
@@ -201,9 +202,7 @@ func (p *PathMap) Paths() []*Path {
 
 	// Build the schema by simply adding the "key"
 	schema := make(map[string]*FieldSchema)
-	for k, v := range p.Schema {
-		schema[k] = v
-	}
+	maps.Copy(schema, p.Schema)
 	schema["key"] = &FieldSchema{
 		Type:        TypeString,
 		Description: fmt.Sprintf("Key for the %s mapping", p.Name),

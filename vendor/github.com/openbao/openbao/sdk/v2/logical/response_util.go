@@ -48,7 +48,7 @@ func RespondErrorCommon(req *Request, resp *Response, err error) (int, error) {
 
 			var keys []string
 			switch k := keysRaw.(type) {
-			case []interface{}:
+			case []any:
 				keys = make([]string, len(k))
 				for i, el := range k {
 					s, ok := el.(string)
@@ -159,25 +159,17 @@ func AdjustErrorStatusCode(status *int, err error) {
 		}
 	}
 
-	// Adjust status code when sealed
-	if errwrap.Contains(err, consts.ErrSealed.Error()) {
-		*status = http.StatusServiceUnavailable
-	}
-
-	if errwrap.Contains(err, consts.ErrAPILocked.Error()) {
-		*status = http.StatusServiceUnavailable
-	}
-
-	// Adjust status code on
-	if errwrap.Contains(err, "http: request body too large") {
-		*status = http.StatusRequestEntityTooLarge
-	}
-
 	// Allow HTTPCoded error passthrough to specify a code
 	var hce HTTPCodedError = &codedError{}
-	if errwrap.ContainsType(err, hce) {
-		t := errwrap.GetType(err, hce)
-		if t != nil {
+	switch {
+	case errwrap.Contains(err, consts.ErrSealed.Error()),
+		errwrap.Contains(err, consts.ErrNamespaceSealed.Error()),
+		errwrap.Contains(err, consts.ErrAPILocked.Error()):
+		*status = http.StatusServiceUnavailable
+	case errwrap.Contains(err, "http: request body too large"):
+		*status = http.StatusRequestEntityTooLarge
+	case errwrap.ContainsType(err, hce):
+		if t := errwrap.GetType(err, hce); t != nil {
 			if coded, ok := t.(HTTPCodedError); ok {
 				*status = coded.Code()
 			}
@@ -203,15 +195,15 @@ func RespondError(w http.ResponseWriter, status int, err error) {
 	enc.Encode(resp)
 }
 
-func RespondErrorAndData(w http.ResponseWriter, status int, data interface{}, err error) {
+func RespondErrorAndData(w http.ResponseWriter, status int, data any, err error) {
 	AdjustErrorStatusCode(&status, err)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 
 	type ErrorAndDataResponse struct {
-		Errors []string    `json:"errors"`
-		Data   interface{} `json:"data"`
+		Errors []string `json:"errors"`
+		Data   any      `json:"data"`
 	}
 	resp := &ErrorAndDataResponse{Errors: make([]string, 0, 1)}
 	if err != nil {

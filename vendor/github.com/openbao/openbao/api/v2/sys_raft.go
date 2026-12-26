@@ -50,7 +50,7 @@ type AutopilotConfig struct {
 
 // MarshalJSON makes the autopilot config fields JSON compatible
 func (ac *AutopilotConfig) MarshalJSON() ([]byte, error) {
-	return json.Marshal(map[string]interface{}{
+	return json.Marshal(map[string]any{
 		"cleanup_dead_servers":               ac.CleanupDeadServers,
 		"last_contact_threshold":             ac.LastContactThreshold.String(),
 		"dead_server_last_contact_threshold": ac.DeadServerLastContactThreshold.String(),
@@ -62,13 +62,13 @@ func (ac *AutopilotConfig) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON parses the autopilot config JSON blob
 func (ac *AutopilotConfig) UnmarshalJSON(b []byte) error {
-	var data interface{}
+	var data any
 	err := json.Unmarshal(b, &data)
 	if err != nil {
 		return err
 	}
 
-	conf := data.(map[string]interface{})
+	conf := data.(map[string]any)
 	if err = mapstructure.WeakDecode(conf, ac); err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (c *Sys) RaftJoinWithContext(ctx context.Context, opts *RaftJoinRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	var result RaftJoinResponse
 	err = resp.DecodeJSON(&result)
@@ -181,7 +181,7 @@ func (c *Sys) RaftSnapshotWithContext(ctx context.Context, snapWriter io.Writer)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	// Make sure that the last file in the archive, SHA256SUMS.sealed, is present
 	// and non-empty.  This is to catch cases where the snapshot failed midstream,
@@ -254,13 +254,13 @@ func (c *Sys) RaftSnapshotRestoreWithContext(ctx context.Context, snapReader io.
 	}
 
 	r := c.c.NewRequest(http.MethodPost, path)
-	r.Body = snapReader
+	r.Body = io.NopCloser(snapReader)
 
 	resp, err := c.c.httpRequestWithContext(ctx, r)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	return nil
 }
@@ -282,7 +282,7 @@ func (c *Sys) RaftAutopilotStateWithContext(ctx context.Context) (*AutopilotStat
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if resp != nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 		if resp.StatusCode == 404 {
 			return nil, nil
 		}
@@ -326,7 +326,7 @@ func (c *Sys) RaftAutopilotConfigurationWithContext(ctx context.Context) (*Autop
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if resp != nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 		if resp.StatusCode == 404 {
 			return nil, nil
 		}
@@ -380,7 +380,7 @@ func (c *Sys) PutRaftAutopilotConfigurationWithContext(ctx context.Context, opts
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	return nil
 }

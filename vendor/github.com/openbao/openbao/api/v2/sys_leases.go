@@ -19,7 +19,7 @@ func (c *Sys) RenewWithContext(ctx context.Context, id string, increment int) (*
 
 	r := c.c.NewRequest(http.MethodPut, "/v1/sys/leases/renew")
 
-	body := map[string]interface{}{
+	body := map[string]any{
 		"increment": increment,
 		"lease_id":  id,
 	}
@@ -31,7 +31,7 @@ func (c *Sys) RenewWithContext(ctx context.Context, id string, increment int) (*
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	return ParseSecret(resp.Body)
 }
@@ -46,7 +46,7 @@ func (c *Sys) LookupWithContext(ctx context.Context, id string) (*Secret, error)
 
 	r := c.c.NewRequest(http.MethodPut, "/v1/sys/leases/lookup")
 
-	body := map[string]interface{}{
+	body := map[string]any{
 		"lease_id": id,
 	}
 	if err := r.SetJSONBody(body); err != nil {
@@ -57,7 +57,7 @@ func (c *Sys) LookupWithContext(ctx context.Context, id string) (*Secret, error)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	return ParseSecret(resp.Body)
 }
@@ -71,7 +71,7 @@ func (c *Sys) RevokeWithContext(ctx context.Context, id string) error {
 	defer cancelFunc()
 
 	r := c.c.NewRequest(http.MethodPut, "/v1/sys/leases/revoke")
-	body := map[string]interface{}{
+	body := map[string]any{
 		"lease_id": id,
 	}
 	if err := r.SetJSONBody(body); err != nil {
@@ -80,7 +80,7 @@ func (c *Sys) RevokeWithContext(ctx context.Context, id string) error {
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if err == nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 	}
 	return err
 }
@@ -97,7 +97,7 @@ func (c *Sys) RevokePrefixWithContext(ctx context.Context, id string) error {
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if err == nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 	}
 	return err
 }
@@ -114,7 +114,7 @@ func (c *Sys) RevokeForceWithContext(ctx context.Context, id string) error {
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if err == nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 	}
 	return err
 }
@@ -143,7 +143,7 @@ func (c *Sys) RevokeWithOptionsWithContext(ctx context.Context, opts *RevokeOpti
 
 	r := c.c.NewRequest(http.MethodPut, path)
 	if !opts.Force {
-		body := map[string]interface{}{
+		body := map[string]any{
 			"sync": opts.Sync,
 		}
 		if err := r.SetJSONBody(body); err != nil {
@@ -153,7 +153,7 @@ func (c *Sys) RevokeWithOptionsWithContext(ctx context.Context, opts *RevokeOpti
 
 	resp, err := c.c.rawRequestWithContext(ctx, r)
 	if err == nil {
-		defer resp.Body.Close()
+		defer resp.Body.Close() //nolint:errcheck
 	}
 	return err
 }

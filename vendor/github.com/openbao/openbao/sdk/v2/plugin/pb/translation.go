@@ -86,18 +86,18 @@ func ErrToProtoErr(e error) *ProtoError {
 		pbErr.ErrType = ErrTypeStatusBadRequest
 	}
 
-	switch {
-	case e == logical.ErrUnsupportedOperation:
+	switch e {
+	case logical.ErrUnsupportedOperation:
 		pbErr.ErrType = ErrTypeUnsupportedOperation
-	case e == logical.ErrUnsupportedPath:
+	case logical.ErrUnsupportedPath:
 		pbErr.ErrType = ErrTypeUnsupportedPath
-	case e == logical.ErrInvalidRequest:
+	case logical.ErrInvalidRequest:
 		pbErr.ErrType = ErrTypeInvalidRequest
-	case e == logical.ErrPermissionDenied:
+	case logical.ErrPermissionDenied:
 		pbErr.ErrType = ErrTypePermissionDenied
-	case e == logical.ErrMultiAuthzPending:
+	case logical.ErrMultiAuthzPending:
 		pbErr.ErrType = ErrTypeMultiAuthzPending
-	case e == logical.ErrUnrecoverable:
+	case logical.ErrUnrecoverable:
 		pbErr.ErrType = ErrTypeUnrecoverable
 	}
 
@@ -166,7 +166,7 @@ func ProtoSecretToLogicalSecret(s *Secret) (*logical.Secret, error) {
 		return nil, nil
 	}
 
-	data := map[string]interface{}{}
+	data := map[string]any{}
 	err := json.Unmarshal([]byte(s.InternalData), &data)
 	if err != nil {
 		return nil, err
@@ -260,7 +260,7 @@ func ProtoRequestToLogicalRequest(r *Request) (*logical.Request, error) {
 		return nil, nil
 	}
 
-	data := map[string]interface{}{}
+	data := map[string]any{}
 	err := json.Unmarshal([]byte(r.Data), &data)
 	if err != nil {
 		return nil, err
@@ -319,9 +319,11 @@ func LogicalConnectionToProtoConnection(c *logical.Connection) *Connection {
 	}
 
 	return &Connection{
-		RemoteAddr:      c.RemoteAddr,
-		RemotePort:      int32(c.RemotePort),
-		ConnectionState: TLSConnectionStateToProtoConnectionState(c.ConnState),
+		RemoteAddr:             c.RemoteAddr,
+		RemotePort:             int32(c.RemotePort),
+		ConnectionState:        TLSConnectionStateToProtoConnectionState(c.ConnState),
+		ProxiedCertificatesRaw: c.ProxiedCertificatesRaw,
+		PeerCertificatesRaw:    c.PeerCertificatesRaw,
 	}
 }
 
@@ -336,9 +338,11 @@ func ProtoConnectionToLogicalConnection(c *Connection) (*logical.Connection, err
 	}
 
 	return &logical.Connection{
-		RemoteAddr: c.RemoteAddr,
-		RemotePort: int(c.RemotePort),
-		ConnState:  cs,
+		RemoteAddr:             c.RemoteAddr,
+		RemotePort:             int(c.RemotePort),
+		ConnState:              cs,
+		ProxiedCertificatesRaw: c.ProxiedCertificatesRaw,
+		PeerCertificatesRaw:    c.PeerCertificatesRaw,
 	}, nil
 }
 
@@ -381,7 +385,7 @@ func ProtoResponseToLogicalResponse(r *Response) (*logical.Response, error) {
 		return nil, err
 	}
 
-	data := map[string]interface{}{}
+	data := map[string]any{}
 	err = json.Unmarshal([]byte(r.Data), &data)
 	if err != nil {
 		return nil, err
@@ -535,7 +539,7 @@ func ProtoAuthToLogicalAuth(a *Auth) (*logical.Auth, error) {
 		return nil, nil
 	}
 
-	data := map[string]interface{}{}
+	data := map[string]any{}
 	if len(a.InternalData) > 0 {
 		err := json.Unmarshal([]byte(a.InternalData), &data)
 		if err != nil {
