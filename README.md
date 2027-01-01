@@ -43,15 +43,15 @@ Create a configuration registering the plugin:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.1.0).
 
 ```sh
 cat << EOF > openbao-config.hcl 
 plugin "secret" "nats" {
     image = "ghcr.io/gabber235/openbao-plugin-secrets-nats"
-    version = "v2.0.0"
+    version = "v2.1.0"
     binary_name = "openbao-plugin-secrets-nats"
-    sha256sum = "26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11"
+    sha256sum = "a606f2cac57181a0e128901ba55a53ad4e04e11a68508bfd3b9dffcd2034a033"
 }
 
 plugin_directory = "$HOME/openbao_plugins" # or wherever it pleases
@@ -88,7 +88,7 @@ $ bao server -dev -config=openbao-config.hcl
 
 <!-- BEGIN CLI SAMPLE -->
 Download the appropriate binary for your platform from the 
-[release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+[release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.1.0).
 Place the downloaded and decompressed `openbao-plugin-secrets-nats` binary in the configured plugin directory.
 
 In a separate terminal, register the plugin with the following command:
@@ -97,12 +97,12 @@ In a separate terminal, register the plugin with the following command:
 > The pre-filled sha256sum is for the linux-amd64 build.
 > The value should be updated with the appropriate hash for
 > your execution environment. You can find sums for all releases 
-> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.0.0).
+> on the [release page](https://github.com/gabber235/openbao-plugin-secrets-nats/releases/tag/v2.1.0).
 
 ```sh
 $ bao plugin register \
-    -version="v2.0.0" \
-    -sha256="26d7ea387974a317de8b0d2d3fbd67dcaf66e9ae08c1d7acf21ef21c3a19ca11" \ 
+    -version="v2.1.0" \
+    -sha256="a606f2cac57181a0e128901ba55a53ad4e04e11a68508bfd3b9dffcd2034a033" \ 
     -command="openbao-plugin-secrets-nats" \
     nats
 Success! Registered plugin: nats
