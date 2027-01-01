@@ -439,6 +439,54 @@ func TestBackend_Creds_Ttl(t *testing.T) {
 			assert.Equal(t, expectedExpiry, expiresAt)
 		})
 	})
+
+	t.Run("zero ttl parameter falls back to the default", func(t *testing.T) {
+		synctest.Test(t, func(_t *testing.T) {
+			t := testBackend(_t)
+
+			id := UserId("op1", "acc1", "user1")
+			SetupTestUser(t, id, map[string]any{
+				"creds_default_ttl": "10m",
+			})
+
+			resp, err := ReadCreds(t, id, map[string]any{
+				"ttl": 0,
+			})
+			RequireNoRespError(t, resp, err)
+
+			claims, err := jwt.DecodeUserClaims(resp.Data["jwt"].(string))
+			require.NoError(t, err)
+
+			expectedExpiry := time.Now().Add(10 * time.Minute).Unix()
+			assert.Equal(t, expectedExpiry, claims.Expires)
+			assert.Equal(t, expectedExpiry, resp.Data["expires_at"])
+			assert.Equal(t, 10*time.Minute, resp.Secret.TTL)
+		})
+	})
+
+	t.Run("zero ttl parameter is capped by max ttl", func(t *testing.T) {
+		synctest.Test(t, func(_t *testing.T) {
+			t := testBackend(_t)
+
+			id := UserId("op1", "acc1", "user1")
+			SetupTestUser(t, id, map[string]any{
+				"creds_max_ttl": "1m",
+			})
+
+			resp, err := ReadCreds(t, id, map[string]any{
+				"ttl": 0,
+			})
+			RequireNoRespError(t, resp, err)
+
+			claims, err := jwt.DecodeUserClaims(resp.Data["jwt"].(string))
+			require.NoError(t, err)
+
+			expectedExpiry := time.Now().Add(1 * time.Minute).Unix()
+			assert.Equal(t, expectedExpiry, claims.Expires)
+			assert.Equal(t, 1*time.Minute, resp.Secret.TTL)
+			assert.NotEmpty(t, resp.Warnings)
+		})
+	})
 }
 
 func TestBackend_Creds_SigningKeys(t *testing.T) {
@@ -514,7 +562,8 @@ func TestBackend_Creds_SigningKeys(t *testing.T) {
 		RequireNoRespError(t, resp, err)
 
 		SetupTestUser(t, id, map[string]any{
-			"default_signing_key": "sk1",
+			"default_signing_key":  "sk1",
+			"allowed_signing_keys": []string{"sk2"},
 		})
 
 		resp, err = ReadCreds(t, id, map[string]any{
@@ -528,11 +577,39 @@ func TestBackend_Creds_SigningKeys(t *testing.T) {
 		accountKey := ReadPublicKey(t, id.accountId().signingKeyId("sk2"))
 		assert.Equal(t, accountKey, userClaims.Issuer)
 	})
+	t.Run("direct not in allowed signing keys fails", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestAccount(t, id.accountId(), nil)
+		resp, err := WriteConfig(t, id.accountId().signingKeyId("sk1"), nil)
+		RequireNoRespError(t, resp, err)
+		resp, err = WriteConfig(t, id.accountId().signingKeyId("sk2"), nil)
+		RequireNoRespError(t, resp, err)
+
+		SetupTestUser(t, id, map[string]any{
+			"default_signing_key": "sk1",
+		})
+
+		resp, err = ReadCreds(t, id, map[string]any{
+			"signing_key": "sk2",
+		})
+		require.NoError(t, err)
+		assert.ErrorContains(t, resp.Error(), "signing key \"sk2\" is not allowed")
+
+		// requesting the default key explicitly is always allowed
+		resp, err = ReadCreds(t, id, map[string]any{
+			"signing_key": "sk1",
+		})
+		RequireNoRespError(t, resp, err)
+	})
 	t.Run("non-existent direct fails", func(_t *testing.T) {
 		t := testBackend(_t)
 
 		id := UserId("op1", "acc1", "user1")
-		SetupTestUser(t, id, nil)
+		SetupTestUser(t, id, map[string]any{
+			"allowed_signing_keys": []string{"sk1"},
+		})
 
 		resp, err := ReadCreds(t, id, map[string]any{
 			"signing_key": "sk1",
@@ -658,5 +735,85 @@ func TestBackend_Creds_Tags(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, jwt.TagList{"k1:v1"}, userClaims.Tags)
+	})
+}
+
+func enableImplicitRevocations(t testContext) {
+	t.Helper()
+
+	resp, err := WriteConfig(t, backendConfigEntry{}, map[string]any{
+		"implicit_revocations_enabled": true,
+	})
+	RequireNoRespError(t, resp, err)
+}
+
+func TestBackend_Creds_Revoke(t *testing.T) {
+	t.Run("revoking a lease leaves the user alone by default", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, id, nil)
+
+		resp, err := ReadCreds(t, id, map[string]any{"ttl": "1h"})
+		RequireNoRespError(t, resp, err)
+
+		revokeResp, err := RevokeCreds(t, resp)
+		RequireNoRespError(t, revokeResp, err)
+
+		assert.Empty(t, ReadAccountJwt(t, id.accountId()).Revocations)
+	})
+
+	t.Run("revoking a lease revokes the user in the account jwt", func(_t *testing.T) {
+		t := testBackend(_t)
+		enableImplicitRevocations(t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, id, nil)
+
+		resp, err := ReadCreds(t, id, map[string]any{"ttl": "1h"})
+		RequireNoRespError(t, resp, err)
+
+		userPub := ReadPublicKey(t, id)
+		assert.NotContains(t, ReadAccountJwt(t, id.accountId()).Revocations, userPub)
+
+		revokeResp, err := RevokeCreds(t, resp)
+		RequireNoRespError(t, revokeResp, err)
+
+		assert.Contains(t, ReadAccountJwt(t, id.accountId()).Revocations, userPub)
+	})
+
+	t.Run("revoking an ephemeral lease revokes the session key", func(_t *testing.T) {
+		t := testBackend(_t)
+		enableImplicitRevocations(t)
+
+		id := EphemeralUserId("op1", "acc1", "user1")
+		SetupTestUser(t, id, nil)
+
+		resp, err := ReadEphemeralCreds(t, id, "session1", map[string]any{"ttl": "1h"})
+		RequireNoRespError(t, resp, err)
+
+		claims, err := jwt.DecodeUserClaims(resp.Data["jwt"].(string))
+		require.NoError(t, err)
+
+		revokeResp, err := RevokeCreds(t, resp)
+		RequireNoRespError(t, revokeResp, err)
+
+		assert.Contains(t, ReadAccountJwt(t, id.accountId()).Revocations, claims.Subject)
+	})
+
+	t.Run("revoking an expiring lease is a noop", func(_t *testing.T) {
+		t := testBackend(_t)
+		enableImplicitRevocations(t)
+
+		id := UserId("op1", "acc1", "user1")
+		SetupTestUser(t, id, nil)
+
+		resp, err := ReadCreds(t, id, map[string]any{"ttl": "1s"})
+		RequireNoRespError(t, resp, err)
+
+		revokeResp, err := RevokeCreds(t, resp)
+		RequireNoRespError(t, revokeResp, err)
+
+		assert.Empty(t, ReadAccountJwt(t, id.accountId()).Revocations)
 	})
 }

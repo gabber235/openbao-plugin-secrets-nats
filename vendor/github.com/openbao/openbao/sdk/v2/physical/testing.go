@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func sortaEqualSlice(t testing.TB, expected []string, actual []string, msg string, args ...interface{}) {
+func sortaEqualSlice(t testing.TB, expected []string, actual []string, msg string, args ...any) {
 	if len(expected) == 0 {
 		require.Equal(t, len(expected), len(actual), msg, args)
 	} else {
@@ -315,7 +315,7 @@ func ExerciseBackend(t testing.TB, b Backend) {
 	// Create multiple items in a path iteratively and ensure
 	// paginated lists work as expected.
 	var created []string
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		name := fmt.Sprintf("key-%d", i)
 		e = &Entry{Key: "foo/" + name, Value: []byte("baz")}
 		err = b.Put(context.Background(), e)
@@ -582,6 +582,51 @@ func ExerciseTransactionalBackend(t testing.TB, b TransactionalBackend) {
 	err = txn.Commit(context.Background())
 	require.NoError(t, err, "failed to commit transaction")
 
+	// Create nested entries within a transaction.
+	foo = &Entry{Key: "testing/foo", Value: []byte("foo")}
+	txn, err = b.BeginTx(context.Background())
+	require.NoError(t, err, "failed to start new transaction")
+	err = txn.Put(context.Background(), foo)
+	require.NoError(t, err, "failed to write entry")
+	entry, err = txn.Get(context.Background(), "testing/foo")
+	require.NoError(t, err, "failed to read entry")
+	require.NotNil(t, entry, "expected to get a non-empty entry")
+	require.Equal(t, string(entry.Value), "foo", "expected written value")
+	entry, err = txn.Get(context.Background(), "foo")
+	require.NoError(t, err, "failed to read entry")
+	require.Nil(t, entry, "expected to get an empty entry since it should not exist")
+	entries, err = txn.List(context.Background(), "")
+	require.NoError(t, err, "failed to list entries")
+	require.Equal(t, entries, []string{"testing/"}, "expected one entry in root storage")
+	entries, err = txn.List(context.Background(), "testing/")
+	require.NoError(t, err, "failed to list entries")
+	require.Equal(t, entries, []string{"foo"}, "expected one entry in testing/ storage")
+	err = txn.Commit(context.Background())
+	require.NoError(t, err, "failed to commit transaction")
+
+	// Delete entry within a transaction.
+	txn, err = b.BeginTx(context.Background())
+	require.NoError(t, err, "failed to start new transaction")
+	entries, err = txn.List(context.Background(), "")
+	require.NoError(t, err, "failed to list entries")
+	require.Equal(t, entries, []string{"testing/"}, "expected one entry in root storage")
+	entries, err = txn.List(context.Background(), "testing/")
+	require.NoError(t, err, "failed to list entries")
+	require.Equal(t, entries, []string{"foo"}, "expected one entry in testing/ storage")
+	err = txn.Delete(context.Background(), "testing/foo")
+	require.NoError(t, err, "failed to delete entry")
+	entry, err = txn.Get(context.Background(), "foo")
+	require.NoError(t, err, "failed to read entry")
+	require.Nil(t, entry, "expected to get nil entry")
+	entries, err = txn.List(context.Background(), "")
+	require.NoError(t, err, "failed to list entries")
+	require.Empty(t, entries, "expected no entries in root storage")
+	entries, err = txn.List(context.Background(), "testing/")
+	require.NoError(t, err, "failed to list entries")
+	require.Empty(t, entries, "expected no entries in testing/ storage")
+	err = txn.Commit(context.Background())
+	require.NoError(t, err, "failed to commit transaction")
+
 	// Ensure we have an empty storage
 	entries, err = b.List(context.Background(), "")
 	require.NoError(t, err, "failed to list storage entries")
@@ -610,14 +655,14 @@ func testTransactionalExclusiveWriters(t testing.TB, b TransactionalBackend) {
 	var wgReaders sync.WaitGroup
 	var wgListers sync.WaitGroup
 	var done atomic.Bool
-	var numFiles int = 25
-	var numWriters int = 100
-	var numWrites int = 25
-	var writeBreak int = 50
-	var numReaders int = 25
-	var readBreak int = 5
-	var numListers int = 5
-	var listBreak int = 10
+	numFiles := 25
+	numWriters := 100
+	numWrites := 25
+	writeBreak := 50
+	numReaders := 25
+	readBreak := 5
+	numListers := 5
+	listBreak := 10
 	var numErrors atomic.Int32
 	for i := 1; i <= numWriters; i++ {
 		wgWriters.Add(1)
@@ -689,12 +734,12 @@ func testTransactionalExclusiveWriters(t testing.TB, b TransactionalBackend) {
 		wgReaders.Add(1)
 		go func(worker int) {
 			defer wgReaders.Done()
-			var read int = 1
+			read := 1
 			time.Sleep(time.Duration(worker) * time.Millisecond)
 
 			for {
 				switch {
-				case done.Load() == true:
+				case done.Load():
 					t.Log("shutting down reader")
 					return
 				default:
@@ -781,12 +826,12 @@ func testTransactionalExclusiveWriters(t testing.TB, b TransactionalBackend) {
 		wgListers.Add(1)
 		go func(worker int) {
 			defer wgListers.Done()
-			var list int = 1
+			list := 1
 			time.Sleep(time.Duration(worker) * time.Millisecond)
 
 			for {
 				switch {
-				case done.Load() == true:
+				case done.Load():
 					t.Log("shutting down lister")
 					return
 				default:
@@ -855,11 +900,11 @@ func testTransactionalMixedWriters(t testing.TB, b TransactionalBackend) {
 	var wgWriters sync.WaitGroup
 	var wgReaders sync.WaitGroup
 	var done atomic.Bool
-	var numFiles int = 25
-	var numWriters int = 100
-	var numWrites int = 25
-	var numReaders int = 25
-	var readBreak int = 5
+	numFiles := 25
+	numWriters := 100
+	numWrites := 25
+	numReaders := 25
+	readBreak := 5
 	var numErrors atomic.Int32
 	for i := 1; i <= numWriters; i++ {
 		wgWriters.Add(1)
@@ -937,12 +982,12 @@ func testTransactionalMixedWriters(t testing.TB, b TransactionalBackend) {
 		wgReaders.Add(1)
 		go func(worker int) {
 			defer wgReaders.Done()
-			var read int = 1
+			read := 1
 			time.Sleep(time.Duration(worker) * time.Millisecond)
 
 			for {
 				switch {
-				case done.Load() == true:
+				case done.Load():
 					t.Log("shutting down reader")
 					return
 				default:

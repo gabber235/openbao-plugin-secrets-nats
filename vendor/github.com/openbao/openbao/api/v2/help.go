@@ -26,7 +26,7 @@ func (c *Client) HelpWithContext(ctx context.Context, path string) (*Help, error
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	var result Help
 	err = resp.DecodeJSON(&result)
@@ -34,7 +34,7 @@ func (c *Client) HelpWithContext(ctx context.Context, path string) (*Help, error
 }
 
 type Help struct {
-	Help    string                 `json:"help"`
-	SeeAlso []string               `json:"see_also"`
-	OpenAPI map[string]interface{} `json:"openapi"`
+	Help    string         `json:"help"`
+	SeeAlso []string       `json:"see_also"`
+	OpenAPI map[string]any `json:"openapi"`
 }

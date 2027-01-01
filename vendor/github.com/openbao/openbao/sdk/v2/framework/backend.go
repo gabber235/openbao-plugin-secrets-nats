@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"sort"
@@ -17,18 +18,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/openbao/go-kms-wrapping/entropy/v2"
-
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	log "github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/go-secure-stdlib/parseutil"
 	"github.com/openbao/openbao/sdk/v2/helper/consts"
 	"github.com/openbao/openbao/sdk/v2/helper/errutil"
-	"github.com/openbao/openbao/sdk/v2/helper/license"
 	"github.com/openbao/openbao/sdk/v2/helper/logging"
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
+
+// regexSingletonCache is used to reduce memory of mounting of multiple
+// builtin plugins of the same type. Frequently these will use similar
+// patterns and thus a singleton cache of regex is useful for limiting
+// redundant memory usage. This is safe as .Longest() is never called
+// on the resulting regex.
+var regexSingletonCache sync.Map
 
 // Backend is an implementation of logical.Backend that allows
 // the implementer to code a backend using a much more programmer-friendly
@@ -114,7 +119,7 @@ type OperationFunc func(context.Context, *logical.Request, *FieldData) (*logical
 type ExistenceFunc func(context.Context, *logical.Request, *FieldData) (bool, error)
 
 // WALRollbackFunc is the callback for rollbacks.
-type WALRollbackFunc func(context.Context, *logical.Request, string, interface{}) error
+type WALRollbackFunc func(context.Context, *logical.Request, string, any) error
 
 // CleanupFunc is the callback for backend unload.
 type CleanupFunc func(context.Context)
@@ -128,7 +133,7 @@ type InitializeFunc func(context.Context, *logical.InitializationRequest) error
 
 // PatchPreprocessorFunc is used by HandlePatchOperation in order to shape
 // the input as defined by request handler prior to JSON marshaling
-type PatchPreprocessorFunc func(map[string]interface{}) (map[string]interface{}, error)
+type PatchPreprocessorFunc func(map[string]any) (map[string]any, error)
 
 // Initialize is the logical.Backend implementation.
 func (b *Backend) Initialize(ctx context.Context, req *logical.InitializationRequest) error {
@@ -164,10 +169,8 @@ func (b *Backend) HandleExistenceCheck(ctx context.Context, req *logical.Request
 
 	// Build up the data for the route, with the URL taking priority
 	// for the fields over the PUT data.
-	raw := make(map[string]interface{}, len(path.Fields))
-	for k, v := range req.Data {
-		raw[k] = v
-	}
+	raw := make(map[string]any, len(path.Fields))
+	maps.Copy(raw, req.Data)
 	for k, v := range captures {
 		raw[k] = v
 	}
@@ -184,7 +187,7 @@ func (b *Backend) HandleExistenceCheck(ctx context.Context, req *logical.Request
 
 	// Call the callback with the request and the data
 	exists, err = path.ExistenceCheck(ctx, req, &fd)
-	return
+	return checkFound, exists, err
 }
 
 // HandleRequest is the logical.Backend implementation.
@@ -213,17 +216,9 @@ func (b *Backend) HandleRequest(ctx context.Context, req *logical.Request) (*log
 		return nil, logical.ErrUnsupportedPath
 	}
 
-	// Check if a feature is required and if the license has that feature
-	if path.FeatureRequired != license.FeatureNone {
-		hasFeature := b.system.HasFeature(path.FeatureRequired)
-		if !hasFeature {
-			return nil, logical.CodedError(401, "Feature Not Enabled")
-		}
-	}
-
 	// Build up the data for the route, with the URL taking priority
 	// for the fields over the PUT data.
-	raw := make(map[string]interface{}, len(path.Fields))
+	raw := make(map[string]any, len(path.Fields))
 	var ignored []string
 	for k, v := range req.Data {
 		raw[k] = v
@@ -286,7 +281,7 @@ func (b *Backend) HandleRequest(ctx context.Context, req *logical.Request) (*log
 	if req.Operation != logical.HelpOperation {
 		err := fd.Validate()
 		if err != nil {
-			return logical.ErrorResponse(fmt.Sprintf("Field validation failed: %s", err.Error())), nil
+			return logical.ErrorResponse("Field validation failed: %s", err.Error()), nil
 		}
 	}
 
@@ -326,14 +321,14 @@ func (b *Backend) HandleRequest(ctx context.Context, req *logical.Request) (*log
 // MergePatch function accepts and returns byte arrays. Null values will unset
 // fields defined within the input's FieldData (as if they were never specified)
 // and remove user-specified keys that exist within a map field.
-func HandlePatchOperation(input *FieldData, resource map[string]interface{}, preprocessor PatchPreprocessorFunc) ([]byte, error) {
+func HandlePatchOperation(input *FieldData, resource map[string]any, preprocessor PatchPreprocessorFunc) ([]byte, error) {
 	var err error
 
 	if resource == nil {
 		return nil, errors.New("resource does not exist")
 	}
 
-	inputMap := map[string]interface{}{}
+	inputMap := map[string]any{}
 
 	for key := range input.Raw {
 		if _, ok := input.Schema[key]; !ok {
@@ -403,14 +398,8 @@ func (b *Backend) Setup(ctx context.Context, config *logical.BackendConfig) erro
 	return nil
 }
 
-// GetRandomReader returns an io.Reader to use for generating key material in
-// backends. If the backend has access to an external entropy source it will
-// return that, otherwise it returns crypto/rand.Reader.
+// GetRandomReader returns crypto/rand.Reader.
 func (b *Backend) GetRandomReader() io.Reader {
-	if sourcer, ok := b.System().(entropy.Sourcer); ok {
-		return entropy.NewReader(sourcer)
-	}
-
 	return rand.Reader
 }
 
@@ -471,7 +460,12 @@ func (b *Backend) init() {
 		if p.Pattern[len(p.Pattern)-1] != '$' {
 			p.Pattern = p.Pattern + "$"
 		}
-		b.pathsRe[i] = regexp.MustCompile(p.Pattern)
+		regexRaw, ok := regexSingletonCache.Load(p.Pattern)
+		if !ok {
+			regexRaw = regexp.MustCompile(p.Pattern)
+			regexSingletonCache.Store(p.Pattern, regexRaw)
+		}
+		b.pathsRe[i] = regexRaw.(*regexp.Regexp)
 	}
 }
 
@@ -687,12 +681,13 @@ func (b *Backend) handleWALRollback(ctx context.Context, req *logical.Request) (
 // FieldSchema is a basic schema to describe the format of a path field.
 type FieldSchema struct {
 	Type        FieldType
-	Default     interface{}
+	Default     any
 	Description string
 
-	// The Required and Deprecated members are only used by openapi, and are not actually
-	// used by the framework.
-	Required   bool
+	// Whether this field is required.
+	Required bool
+
+	// Whether this field is deprecated. This only shows in the help text.
 	Deprecated bool
 
 	// Query indicates this field will be sent as a query parameter:
@@ -706,7 +701,7 @@ type FieldSchema struct {
 	// This constraint is not (yet) enforced by the framework, but the list is
 	// output as part of OpenAPI generation and may effect documentation and
 	// dynamic UI generation.
-	AllowedValues []interface{}
+	AllowedValues []any
 
 	// DisplayAttrs provides hints for UI and documentation generators. They
 	// will be included in OpenAPI output if set.
@@ -715,7 +710,7 @@ type FieldSchema struct {
 
 // DefaultOrZero returns the default value if it is set, or otherwise
 // the zero value of the type.
-func (s *FieldSchema) DefaultOrZero() interface{} {
+func (s *FieldSchema) DefaultOrZero() any {
 	if s.Default != nil {
 		switch s.Type {
 		case TypeDurationSecond, TypeSignedDurationSecond:
@@ -734,7 +729,7 @@ func (s *FieldSchema) DefaultOrZero() interface{} {
 }
 
 // Zero returns the correct zero-value for a specific FieldType
-func (t FieldType) Zero() interface{} {
+func (t FieldType) Zero() any {
 	switch t {
 	case TypeString, TypeNameString, TypeLowerCaseString:
 		return ""
@@ -745,13 +740,13 @@ func (t FieldType) Zero() interface{} {
 	case TypeBool:
 		return false
 	case TypeMap:
-		return map[string]interface{}{}
+		return map[string]any{}
 	case TypeKVPairs:
 		return map[string]string{}
 	case TypeDurationSecond, TypeSignedDurationSecond:
 		return 0
 	case TypeSlice:
-		return []interface{}{}
+		return []any{}
 	case TypeStringSlice, TypeCommaStringSlice:
 		return []string{}
 	case TypeCommaIntSlice:

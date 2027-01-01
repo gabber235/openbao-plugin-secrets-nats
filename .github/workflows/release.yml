@@ -1,7 +1,6 @@
 name: Release
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - master
@@ -16,20 +15,20 @@ env:
   OUTPUT_DIR: bin
   RELEASE_DIR: release
   PLUGIN_NAME: openbao-plugin-secrets-nats
-  IMAGE_NAME: ghcr.io/gabber235/openbao-plugin-secrets-nats
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
   version:
     name: Determine version
     runs-on: ubuntu-latest
-    if: "inputs.force || (!contains(github.event.head_commit.message, '(no ci)') && !startsWith(github.event.head_commit.message, 'chore'))"
+    if: "!contains(github.event.head_commit.message, '(no ci)') && !startsWith(github.event.head_commit.message, 'chore')"
     outputs:
       tag: ${{ steps.version.outputs.new_tag }}
       version: ${{ steps.version.outputs.new_version }}
       changelog: ${{ steps.version.outputs.changelog }}
       type: ${{ steps.version.outputs.release_type }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Determine next version
         id: version
         uses: mathieudutour/github-tag-action@v6.2
@@ -47,12 +46,12 @@ jobs:
         architecture: [amd64, arm64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
@@ -61,7 +60,7 @@ jobs:
           make "OUTPUT_DIR=${{ env.OUTPUT_DIR }}" "GOOS=${{ matrix.os }}" "GOARCH=${{ matrix.architecture }}" VERSION=${{ needs.version.outputs.tag }} build
 
       - name: Upload built artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: plugin-${{ matrix.os }}-${{ matrix.architecture }}
           path: ${{ env.OUTPUT_DIR }}/*
@@ -74,18 +73,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ env.OUTPUT_DIR }}
           pattern: plugin-*
           merge-multiple: true
 
-      - name: Package / Update README.md / Update Wiki
+      - name: Package / Update README.md
         id: package
         run: |
           make "OUTPUT_DIR=${{ env.OUTPUT_DIR }}" "RELEASE_DIR=${{ env.RELEASE_DIR }}" package
@@ -99,7 +98,7 @@ jobs:
           echo "__EOF__" >> "$GITHUB_OUTPUT"
 
       - name: Commit & Push
-        uses: EndBug/add-and-commit@v9.1.4
+        uses: EndBug/add-and-commit@v11
         with:
           add: README.md
           author_name: github-actions[bot]
@@ -132,29 +131,33 @@ jobs:
       BUILDX_NO_DEFAULT_ATTESTATIONS: 1
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ env.OUTPUT_DIR }}
           pattern: plugin-*
           merge-multiple: true
 
+      - name: Export targets
+        id: export-targets
+        run: echo "targets=$(make "OUTPUT_DIR=${{ env.OUTPUT_DIR }}" print-targets)" >> "$GITHUB_OUTPUT"
+
       - name: Login to Github Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           push: true
           cache-from: type=gha
@@ -162,36 +165,14 @@ jobs:
           file: Containerfile
           context: .
           tags: ${{ env.IMAGE_NAME }}:${{ needs.version.outputs.tag }}
-          platforms: darwin/amd64,darwin/arm64,linux/amd64,linux/arm64,windows/amd64,windows/arm64
+          platforms: ${{ steps.export-targets.outputs.targets }}
           annotations: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           build-args: |
             BIN=${{ env.OUTPUT_DIR }}
             PLUGIN_NAME=${{ env.PLUGIN_NAME }}
 
-      - name: Install oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Fix arm64 variant in manifest list
-        run: |
-          TAG=${{ env.IMAGE_NAME }}:${{ needs.version.outputs.tag }}
-          IMG=${{ env.IMAGE_NAME }}
-          docker buildx imagetools inspect --raw "$TAG" > /tmp/orig.json
-          jq '.manifests |= map(if .platform.architecture == "arm64" and .platform.os == "linux" then .platform.variant = "v8" else . end)' /tmp/orig.json > /tmp/fixed.json
-          oras manifest push "$TAG" /tmp/fixed.json
-
-  update-wiki:
-    name: Update Wiki
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: GitHub Wiki Action
-        uses: Andrew-Chen-Wang/github-wiki-action@v5.0.3
-        with:
-          strategy: init
-          path: docs/
-          preprocess: true
+      # OpenBao's OCI plugin download matches linux/arm64/v8 exactly; buildx
+      # publishes plain linux/arm64. See scripts/add-arm64-variant.sh.
+      - name: Add arm64 v8 platform variant
+        run: ./scripts/add-arm64-variant.sh "${{ env.IMAGE_NAME }}:${{ needs.version.outputs.tag }}"

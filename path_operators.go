@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
@@ -284,7 +283,7 @@ func (b *backend) operatorExists(ctx context.Context, s logical.Storage, id oper
 }
 
 func (b *backend) pathOperatorCreateUpdate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -454,6 +453,7 @@ func (b *backend) pathOperatorCreateUpdate(ctx context.Context, req *logical.Req
 		}
 	}
 
+	updatedAccounts := []accountId{}
 	if operator.DefaultSigningKey != oldDefaultSigningKey {
 		for account, err := range b.listAccounts(ctx, req.Storage, id) {
 			if err != nil {
@@ -475,12 +475,17 @@ func (b *backend) pathOperatorCreateUpdate(ctx context.Context, req *logical.Req
 			for _, v := range warnings {
 				resp.AddWarning(v)
 			}
+
+			updatedAccounts = append(updatedAccounts, account.accountId)
 		}
 	}
 
 	if err := logical.EndTxStorage(ctx, req); err != nil {
 		return nil, err
 	}
+
+	// no-op while the account server is suspended after an operator jwt change
+	b.syncAccountUpdates(ctx, resp, updatedAccounts)
 
 	return resp, nil
 }
@@ -537,7 +542,7 @@ func (b *backend) pathOperatorList(ctx context.Context, req *logical.Request, da
 }
 
 func (b *backend) pathOperatorDelete(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -584,6 +589,19 @@ func (b *backend) pathOperatorDelete(ctx context.Context, req *logical.Request, 
 		return nil, err
 	}
 
+	// delete operator signing keys, otherwise an operator recreated with
+	// the same name would trust them again
+	for name, err := range listPaged(ctx, req.Storage, id.signingKeyPrefix(), DefaultPagingSize) {
+		if err != nil {
+			return nil, err
+		}
+
+		err = req.Storage.Delete(ctx, id.signingKeyId(name).nkeyPath())
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// delete accounts
 	for acc, err := range listPaged(ctx, req.Storage, id.accountsConfigPrefix(), DefaultPagingSize) {
 		if err != nil {
@@ -600,6 +618,9 @@ func (b *backend) pathOperatorDelete(ctx context.Context, req *logical.Request, 
 		return nil, err
 	}
 
-	// we're not syncing anything because we're deleting the operator
+	// we're not syncing anything because we're deleting the operator,
+	// but its account server connection must not outlive it
+	b.closeAccountServer(id.op)
+
 	return nil, nil
 }

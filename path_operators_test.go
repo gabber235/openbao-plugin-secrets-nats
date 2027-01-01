@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/abstractnats"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -600,6 +600,10 @@ func TestBackend_Operator_Claims_Suspend(t *testing.T) {
 		})
 		RequireNoRespError(t, resp, err)
 
+		// the default signing key change reissues the system account jwt,
+		// which is synced since the account server isn't suspended
+		ExpectUpdateSync(t, nats, nil)
+
 		WriteConfig(t, opId, map[string]any{
 			"default_signing_key": "sk1",
 		})
@@ -719,7 +723,7 @@ func TestBackend_Operator_CascadingDelete(_t *testing.T) {
 	RequireNoRespError(t, resp, err)
 	assert.Nil(t, resp)
 	// operator signing key
-	AssertConfigDeleted(t, accId)
+	AssertConfigDeleted(t, opSkId)
 	// operator key
 	AssertNKeyDeleted(t, opId)
 	// operator jwt
@@ -744,4 +748,46 @@ func TestBackend_Operator_CascadingDelete(_t *testing.T) {
 	AssertNKeyDeleted(t, userId)
 	// ephemeral user
 	AssertConfigDeleted(t, ephUserId)
+}
+
+func TestBackend_Operator_RecreateDoesNotReuseSigningKeys(_t *testing.T) {
+	t := testBackend(_t)
+
+	opId := OperatorId("op1")
+	SetupTestOperator(t, opId, nil)
+
+	resp, err := WriteConfig(t, opId.signingKeyId("sk1"), nil)
+	RequireNoRespError(t, resp, err)
+	oldSigningKey := ReadPublicKey(t, opId.signingKeyId("sk1"))
+
+	resp, err = DeleteConfig(t, opId, nil)
+	RequireNoRespError(t, resp, err)
+
+	SetupTestOperator(t, opId, nil)
+
+	assert.NotContains(t, ReadOperatorJwt(t, opId).SigningKeys, oldSigningKey)
+}
+
+func TestBackend_Operator_ClaimSigningKeysKept(_t *testing.T) {
+	t := testBackend(_t)
+
+	opId := OperatorId("op1")
+
+	externalKp, err := nkeys.CreateOperator()
+	require.NoError(t, err)
+	externalKey, err := externalKp.PublicKey()
+	require.NoError(t, err)
+
+	SetupTestOperator(t, opId, map[string]any{
+		"claims": map[string]any{
+			"signing_keys": []string{externalKey},
+		},
+	})
+
+	resp, err := WriteConfig(t, opId.signingKeyId("sk1"), nil)
+	RequireNoRespError(t, resp, err)
+	managedKey := ReadPublicKey(t, opId.signingKeyId("sk1"))
+
+	signingKeys := ReadOperatorJwt(t, opId).SigningKeys
+	assert.ElementsMatch(t, []string{externalKey, managedKey}, signingKeys)
 }

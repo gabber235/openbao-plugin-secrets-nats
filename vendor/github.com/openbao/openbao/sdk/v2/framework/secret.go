@@ -5,6 +5,7 @@ package framework
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -45,12 +46,10 @@ func (s *Secret) Renewable() bool {
 }
 
 func (s *Secret) Response(
-	data, internal map[string]interface{},
+	data, internal map[string]any,
 ) *logical.Response {
-	internalData := make(map[string]interface{})
-	for k, v := range internal {
-		internalData[k] = v
-	}
+	internalData := make(map[string]any)
+	maps.Copy(internalData, internal)
 	internalData["secret_type"] = s.Type
 
 	return &logical.Response{

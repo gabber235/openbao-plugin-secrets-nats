@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -34,7 +35,7 @@ func pathUserCreds(b *backend) []*framework.Path {
 				"user":     userField,
 				"signing_key": {
 					Type:        framework.TypeString,
-					Description: "Specify the name of an account signing key to use when signing these credentials. If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key.",
+					Description: "Specify the name of an account signing key to use when signing these credentials. If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key. A different signing key must be listed in the user's `allowed_signing_keys`.",
 					Required:    false,
 				},
 				"ttl": {
@@ -129,47 +130,16 @@ func (b *backend) pathUserCredsRead(ctx context.Context, req *logical.Request, d
 		return nil, nil
 	}
 
-	ttl := time.Duration(0)
-	ttlRaw, ok := d.GetOk("ttl")
-	if ok {
-		ttl = time.Duration(ttlRaw.(int)) * time.Second
-	} else if user.CredsDefaultTtl > 0 {
-		ttl = user.CredsDefaultTtl
-	} else {
-		ttl = b.System().DefaultLeaseTTL()
-	}
-
-	var warnings []string
-	if user.CredsMaxTtl > 0 && ttl > user.CredsMaxTtl {
-		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than the user's creds_max_ttl of %s; capping accordingly", ttl.String(), user.CredsMaxTtl.String()))
-		ttl = user.CredsMaxTtl
-	}
-
-	maxTtl := b.System().MaxLeaseTTL()
-	if ttl > maxTtl {
-		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than OpenBao's max lease ttl %s; capping accordingly", ttl.String(), maxTtl.String()))
-		ttl = maxTtl
-	}
+	ttl, warnings := b.resolveCredsTtl(d, user.CredsDefaultTtl, user.CredsMaxTtl)
 
 	var tags []string = nil
 	if tagsRaw, ok := d.GetOk("tags"); ok {
 		tags = tagsRaw.([]string)
 	}
 
-	signingKeyName := d.Get("signing_key").(string)
-
-	if signingKeyName == "" {
-		signingKeyName = user.DefaultSigningKey
-	}
-
-	if signingKeyName == "" {
-		account, err := b.Account(ctx, req.Storage, id.accountId())
-		if err != nil {
-			return nil, err
-		}
-		if account != nil {
-			signingKeyName = account.DefaultSigningKey
-		}
+	signingKeyName, err := b.resolveSigningKeyName(ctx, req.Storage, id.accountId(), d.Get("signing_key").(string), user.DefaultSigningKey, user.AllowedSigningKeys)
+	if err != nil {
+		return logical.ErrorResponse("failed to generate user creds: %s", err.Error()), nil
 	}
 
 	nbf := int64(0)
@@ -269,6 +239,7 @@ func (b *backend) pathUserCredsRead(ctx context.Context, req *logical.Request, d
 		resp.Data["signing_key"] = signingKeyName
 	}
 
+	resp.Warnings = append(resp.Warnings, warnings...)
 	resp.Warnings = append(resp.Warnings, enrichWarnings...)
 	resp.Warnings = append(resp.Warnings, result.warnings...)
 
@@ -276,6 +247,91 @@ func (b *backend) pathUserCredsRead(ctx context.Context, req *logical.Request, d
 	resp.Secret.LeaseOptions.MaxTTL = resp.Secret.TTL
 
 	return resp, nil
+}
+
+// resolveSigningKeyName picks the name of the account signing key used to sign
+// generated creds: the user's default signing key, else the account's. A caller
+// may request a different key only if the user lists it in allowed_signing_keys;
+// otherwise anyone able to generate creds could pick a key whose scope or
+// claims grant broader permissions.
+func (b *backend) resolveSigningKeyName(ctx context.Context, s logical.Storage, accId accountId, requested, userDefault string, allowed []string) (string, error) {
+	defaultKey := userDefault
+	if defaultKey == "" {
+		account, err := b.Account(ctx, s, accId)
+		if err != nil {
+			return "", err
+		}
+		if account != nil {
+			defaultKey = account.DefaultSigningKey
+		}
+	}
+
+	if requested == "" || requested == defaultKey {
+		return defaultKey, nil
+	}
+
+	if slices.Contains(allowed, requested) {
+		return requested, nil
+	}
+
+	return "", fmt.Errorf("signing key %q is not allowed; add it to the user's allowed_signing_keys to permit it", requested)
+}
+
+// internalDataInt64 reads an integer stored in lease internal data, which is
+// a float64 after a JSON round trip but may be an int64 when passed in-process.
+func internalDataInt64(raw any) (int64, error) {
+	switch v := raw.(type) {
+	case float64:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	case int:
+		return int64(v), nil
+	case json.Number:
+		return v.Int64()
+	default:
+		return 0, fmt.Errorf("unexpected type %T", raw)
+	}
+}
+
+// resolveCredsTtl determines the ttl of generated creds. A requested ttl that is
+// unset or not positive falls back to the default ttl, then to the system
+// default. The result is clamped by maxTtl and the system max ttl, and is
+// always positive: a ttl of 0 would produce a JWT that never expires.
+func (b *backend) resolveCredsTtl(d *framework.FieldData, defaultTtl, maxTtl time.Duration) (time.Duration, []string) {
+	var warnings []string
+
+	ttl := time.Duration(0)
+	if ttlRaw, ok := d.GetOk("ttl"); ok {
+		ttl = time.Duration(ttlRaw.(int)) * time.Second
+	}
+	if ttl <= 0 {
+		ttl = defaultTtl
+	}
+	if ttl <= 0 {
+		ttl = b.System().DefaultLeaseTTL()
+	}
+
+	if maxTtl > 0 && ttl > maxTtl {
+		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than the user's creds_max_ttl of %s; capping accordingly", ttl.String(), maxTtl.String()))
+		ttl = maxTtl
+	}
+
+	systemMaxTtl := b.System().MaxLeaseTTL()
+	if systemMaxTtl > 0 && ttl > systemMaxTtl {
+		warnings = append(warnings, fmt.Sprintf("ttl of %s is greater than OpenBao's max lease ttl %s; capping accordingly", ttl.String(), systemMaxTtl.String()))
+		ttl = systemMaxTtl
+	}
+
+	if ttl <= 0 {
+		// no usable default was configured anywhere; fall back to the largest allowed ttl
+		ttl = maxTtl
+		if ttl <= 0 || (systemMaxTtl > 0 && ttl > systemMaxTtl) {
+			ttl = systemMaxTtl
+		}
+	}
+
+	return ttl, warnings
 }
 
 func (b *backend) pathUserCredsExistenceCheck(ctx context.Context, req *logical.Request, d *framework.FieldData) (bool, error) {
@@ -373,9 +429,12 @@ func (b *backend) userCredsRevoke(ctx context.Context, req *logical.Request, dat
 		return nil, nil
 	}
 
-	expRaw := req.Secret.InternalData["exp"]
+	expUnix, err := internalDataInt64(req.Secret.InternalData["exp"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid lease internal data: %w", err)
+	}
 
-	exp := time.Unix(int64(expRaw.(float64)), 0)
+	exp := time.Unix(expUnix, 0)
 	now := time.Now()
 	ttl := exp.Sub(now)
 
@@ -383,6 +442,9 @@ func (b *backend) userCredsRevoke(ctx context.Context, req *logical.Request, dat
 		// jwt is already (nearly) expired, no need to do anything
 		return nil, nil
 	}
+
+	b.writeLock.Lock()
+	defer b.writeLock.Unlock()
 
 	id := AccountRevocationId(
 		req.Secret.InternalData["op"].(string),
@@ -418,6 +480,12 @@ func (b *backend) userCredsRevoke(ctx context.Context, req *logical.Request, dat
 	err = storeInStorage(ctx, req.Storage, id.configPath(), revocation)
 	if err != nil {
 		return nil, err
+	}
+
+	// the revocation only takes effect once it is part of the account jwt
+	_, err = b.issueAndSaveAccountJWT(ctx, req.Storage, id.accountId())
+	if err != nil {
+		return nil, fmt.Errorf("failed to reissue jwt for account %q: %w", id.acc, err)
 	}
 
 	err = b.syncAccountUpdate(ctx, id.accountId())

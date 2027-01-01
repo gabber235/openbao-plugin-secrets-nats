@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
 	"github.com/nats-io/jwt/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stretchr/testify/assert"
@@ -195,6 +196,15 @@ func TestBackend_AccountSigningKey_Config(t *testing.T) {
 				assert.Equal(t, id.name, userScope.Role)
 				assert.Equal(t, tc.description, userScope.Description)
 				assert.Equal(t, template, userScope.Template)
+
+				resp, err = ReadConfig(t, id)
+				RequireNoRespError(t, resp, err)
+				assert.Equal(t, true, resp.Data["scoped"])
+				if tc.description != "" {
+					assert.Equal(t, tc.description, resp.Data["description"])
+				} else {
+					assert.NotContains(t, resp.Data, "description")
+				}
 			} else {
 				assert.Nil(t, scope)
 			}
@@ -323,5 +333,87 @@ func TestBackend_OperatorSigningKey_Defaults(t *testing.T) {
 		RequireNoRespError(t, resp, err)
 
 		assert.Contains(t, resp.Warnings, "reissued jwt for account \"acc1\" as it is signed with the default key")
+	})
+}
+
+func TestBackend_AccountSigningKey_Sync(t *testing.T) {
+	t.Run("sync on delete", func(_t *testing.T) {
+		nats := abstractnats.NewMock(_t)
+		defer nats.AssertNoLingering(_t)
+		t := testBackendWithNats(_t, nats)
+
+		id := AccountSigningKeyId("op1", "acc1", "sk1")
+		SetupTestAccount(t, id.accountId(), nil)
+
+		resp, err := WriteConfig(t, id, nil)
+		RequireNoRespError(t, resp, err)
+
+		skPublicKey := ReadPublicKey(t, id)
+
+		resp, err = WriteConfig(t, id.operatorId().accountServerId(), map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		var receivedJwt string
+		ExpectUpdateSync(t, nats, &receivedJwt)
+
+		resp, err = DeleteConfig(t, id, nil)
+		RequireNoRespError(t, resp, err)
+
+		receivedClaims, err := jwt.DecodeAccountClaims(receivedJwt)
+		require.NoError(t, err)
+		assert.NotContains(t, receivedClaims.SigningKeys, skPublicKey)
+	})
+}
+
+func TestBackend_AccountSigningKey_RequiresAccount(_t *testing.T) {
+	t := testBackend(_t)
+
+	id := AccountSigningKeyId("op1", "acc1", "sk1")
+	SetupTestOperator(t, id.operatorId(), nil)
+
+	resp, err := WriteConfig(t, id, nil)
+	require.NoError(t, err)
+	assert.ErrorContains(t, resp.Error(), "account \"acc1\" does not exist")
+
+	// the key must not be picked up by an account created later
+	SetupTestAccount(t, id.accountId(), nil)
+	resp, err = ReadConfig(t, id)
+	RequireNoRespError(t, resp, err)
+	assert.Nil(t, resp)
+	assert.Empty(t, ReadAccountJwt(t, id.accountId()).SigningKeys)
+}
+
+func TestBackend_OperatorSigningKey_Sync(t *testing.T) {
+	t.Run("sync accounts reissued with a new signing key", func(_t *testing.T) {
+		nats := abstractnats.NewMock(_t)
+		defer nats.AssertNoLingering(_t)
+		t := testBackendWithNats(_t, nats)
+
+		accId := AccountId("op1", "acc1")
+		SetupTestAccount(t, accId, map[string]any{
+			"signing_key": "sk1",
+		})
+
+		resp, err := WriteConfig(t, accId.operatorId().accountServerId(), map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		var receivedJwt string
+		ExpectUpdateSync(t, nats, &receivedJwt)
+
+		skId := accId.operatorId().signingKeyId("sk1")
+		resp, err = WriteConfig(t, skId, nil)
+		RequireNoRespError(t, resp, err)
+
+		claims, err := jwt.DecodeAccountClaims(receivedJwt)
+		require.NoError(t, err)
+		assert.Equal(t, ReadPublicKey(t, skId), claims.Issuer)
 	})
 }

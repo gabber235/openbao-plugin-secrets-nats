@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,13 +43,13 @@ func NewOASDocument(version string) *OASDocument {
 }
 
 // NewOASDocumentFromMap builds an OASDocument from an existing map version of a document.
-// If a document has been decoded from JSON or received from a plugin, it will be as a map[string]interface{}
+// If a document has been decoded from JSON or received from a plugin, it will be as a map[string]any
 // and needs special handling beyond the default mapstructure decoding.
-func NewOASDocumentFromMap(input map[string]interface{}) (*OASDocument, error) {
+func NewOASDocumentFromMap(input map[string]any) (*OASDocument, error) {
 	// The Responses map uses integer keys (the response code), but once translated into JSON
 	// (e.g. during the plugin transport) these become strings. mapstructure will not coerce these back
 	// to integers without a custom decode hook.
-	decodeHook := func(src reflect.Type, tgt reflect.Type, inputRaw interface{}) (interface{}, error) {
+	decodeHook := func(src reflect.Type, tgt reflect.Type, inputRaw any) (any, error) {
 		// Only alter data if:
 		//  1. going from string to int
 		//  2. string represent an int in status code range (100-599)
@@ -117,6 +118,7 @@ type OASPathItem struct {
 
 	Get    *OASOperation `json:"get,omitempty"`
 	Post   *OASOperation `json:"post,omitempty"`
+	Patch  *OASOperation `json:"patch,omitempty"`
 	Delete *OASOperation `json:"delete,omitempty"`
 }
 
@@ -169,15 +171,15 @@ type OASSchema struct {
 	// approach than OASParameter (unfortunately), but is how JSONSchema handles 'required'.
 	Required []string `json:"required,omitempty"`
 
-	Items      *OASSchema    `json:"items,omitempty"`
-	Format     string        `json:"format,omitempty"`
-	Pattern    string        `json:"pattern,omitempty"`
-	Enum       []interface{} `json:"enum,omitempty"`
-	Default    interface{}   `json:"default,omitempty"`
-	Example    interface{}   `json:"example,omitempty"`
-	Deprecated bool          `json:"deprecated,omitempty"`
+	Items      *OASSchema `json:"items,omitempty"`
+	Format     string     `json:"format,omitempty"`
+	Pattern    string     `json:"pattern,omitempty"`
+	Enum       []any      `json:"enum,omitempty"`
+	Default    any        `json:"default,omitempty"`
+	Example    any        `json:"example,omitempty"`
+	Deprecated bool       `json:"deprecated,omitempty"`
 	// DisplayName      string             `json:"x-vault-displayName,omitempty" mapstructure:"x-vault-displayName,omitempty"`
-	DisplayValue     interface{}        `json:"x-vault-displayValue,omitempty" mapstructure:"x-vault-displayValue,omitempty"`
+	DisplayValue     any                `json:"x-vault-displayValue,omitempty" mapstructure:"x-vault-displayValue,omitempty"`
 	DisplaySensitive bool               `json:"x-vault-displaySensitive,omitempty" mapstructure:"x-vault-displaySensitive,omitempty"`
 	DisplayGroup     string             `json:"x-vault-displayGroup,omitempty" mapstructure:"x-vault-displayGroup,omitempty"`
 	DisplayAttrs     *DisplayAttributes `json:"x-vault-displayAttrs,omitempty" mapstructure:"x-vault-displayAttrs,omitempty"`
@@ -324,8 +326,8 @@ func documentPath(p *Path, specialPaths *logical.Paths, requestResponsePrefix st
 				}
 			}
 
-			// If both List and Read are defined, only process Read.
-			if opType == logical.ListOperation && operations[logical.ReadOperation] != nil {
+			// If both List or Scan and Read are defined, only process Read.
+			if slices.Contains([]logical.Operation{logical.ListOperation, logical.ScanOperation}, opType) && operations[logical.ReadOperation] != nil {
 				continue
 			}
 
@@ -345,8 +347,8 @@ func documentPath(p *Path, specialPaths *logical.Paths, requestResponsePrefix st
 			op.Deprecated = props.Deprecated
 			op.OperationID = operationID
 
-			// Add any fields not present in the path as body parameters for POST.
-			if opType == logical.CreateOperation || opType == logical.UpdateOperation {
+			// Add any fields not present in the path as body parameters for POST or PATCH.
+			if opType == logical.CreateOperation || opType == logical.UpdateOperation || opType == logical.PatchOperation {
 				s := &OASSchema{
 					Type:       "object",
 					Properties: make(map[string]*OASSchema),
@@ -410,39 +412,68 @@ func documentPath(p *Path, specialPaths *logical.Paths, requestResponsePrefix st
 
 			// LIST is represented as GET with a `list` query parameter.
 			if opType == logical.ListOperation {
-				// Only accepts List (due to the above skipping of ListOperations that also have ReadOperations)
+				// Only accepts List and maybe Scan (due to the above skipping of ListOperations that also have ReadOperations)
+				description := "Must be set to `true`"
+				if operations[logical.ScanOperation] != nil {
+					description = "Must be set to `true` or else `scan` must be set to `true`"
+
+					op.Parameters = append(op.Parameters, OASParameter{
+						Name:        "scan",
+						Description: "Must be set to `true` or else `list` must be set to `true`",
+						Required:    true,
+						In:          "query",
+						Schema:      &OASSchema{Type: "string", Enum: []any{"true"}},
+					})
+				}
+
 				op.Parameters = append(op.Parameters, OASParameter{
 					Name:        "list",
-					Description: "Must be set to `true`",
+					Description: description,
 					Required:    true,
 					In:          "query",
-					Schema:      &OASSchema{Type: "string", Enum: []interface{}{"true"}},
+					Schema:      &OASSchema{Type: "string", Enum: []any{"true"}},
 				})
 			} else if opType == logical.ScanOperation {
-				// Only accepts List (due to the above skipping of ListOperations that also have ReadOperations)
+				// Only accepts Scan and maybe List (due to the above skipping of ScanOperations that also have ReadOperations)
+				description := "Must be set to `true`"
+				if operations[logical.ListOperation] != nil {
+					description = "Must be set to `true` or else `list` must be set to `true`"
+
+					op.Parameters = append(op.Parameters, OASParameter{
+						Name:        "list",
+						Description: "Must be set to `true` or else `scan` must be set to `true`",
+						Required:    true,
+						In:          "query",
+						Schema:      &OASSchema{Type: "string", Enum: []any{"true"}},
+					})
+				}
+
 				op.Parameters = append(op.Parameters, OASParameter{
 					Name:        "scan",
-					Description: "Must be set to `true`",
+					Description: description,
 					Required:    true,
 					In:          "query",
-					Schema:      &OASSchema{Type: "string", Enum: []interface{}{"true"}},
+					Schema:      &OASSchema{Type: "string", Enum: []any{"true"}},
 				})
-			} else if opType == logical.ReadOperation && operations[logical.ListOperation] != nil {
-				// Accepts both Read and List
-				op.Parameters = append(op.Parameters, OASParameter{
-					Name:        "list",
-					Description: "Return a list if `true`",
-					In:          "query",
-					Schema:      &OASSchema{Type: "string"},
-				})
-			} else if opType == logical.ReadOperation && operations[logical.ScanOperation] != nil {
-				// Accepts both Read and List
-				op.Parameters = append(op.Parameters, OASParameter{
-					Name:        "scan",
-					Description: "Return a recursive list if `true`",
-					In:          "query",
-					Schema:      &OASSchema{Type: "string"},
-				})
+			} else if opType == logical.ReadOperation {
+				if operations[logical.ListOperation] != nil {
+					// Accepts both Read and List
+					op.Parameters = append(op.Parameters, OASParameter{
+						Name:        "list",
+						Description: "Return a list if `true`",
+						In:          "query",
+						Schema:      &OASSchema{Type: "string"},
+					})
+				}
+				if operations[logical.ScanOperation] != nil {
+					// Accepts both Read and List
+					op.Parameters = append(op.Parameters, OASParameter{
+						Name:        "scan",
+						Description: "Return a recursive list if `true`",
+						In:          "query",
+						Schema:      &OASSchema{Type: "string"},
+					})
+				}
 			}
 
 			// Add tags based on backend type
@@ -519,8 +550,17 @@ func documentPath(p *Path, specialPaths *logical.Paths, requestResponsePrefix st
 					}
 
 					if len(resp.Fields) != 0 {
-						responseName := hyphenatedToTitleCase(operationID) + "Response"
-						doc.Components.Schemas[responseName] = responseSchema
+						// Use custom schema name if provided, otherwise generate from operationID
+						responseName := resp.SchemaName
+						if responseName == "" {
+							responseName = hyphenatedToTitleCase(operationID) + "Response"
+						}
+
+						// Only add to schemas if not already present (allows schema reuse)
+						if _, exists := doc.Components.Schemas[responseName]; !exists {
+							doc.Components.Schemas[responseName] = responseSchema
+						}
+
 						content = OASContent{
 							"application/json": &OASMediaTypeObject{
 								Schema: &OASSchema{Ref: fmt.Sprintf("#/components/schemas/%s", responseName)},
@@ -538,10 +578,12 @@ func documentPath(p *Path, specialPaths *logical.Paths, requestResponsePrefix st
 			switch opType {
 			case logical.CreateOperation, logical.UpdateOperation:
 				pi.Post = op
-			case logical.ReadOperation, logical.ListOperation:
+			case logical.ReadOperation, logical.ListOperation, logical.ScanOperation:
 				pi.Get = op
 			case logical.DeleteOperation:
 				pi.Delete = op
+			case logical.PatchOperation:
+				pi.Patch = op
 			}
 		}
 
@@ -560,7 +602,7 @@ func specialPathMatch(path string, specialPaths []string) bool {
 		if len(pathParts) < len(specialPathParts) {
 			return false
 		}
-		for i := 0; i < len(specialPathParts); i++ {
+		for i := range specialPathParts {
 			var (
 				part    = pathParts[i]
 				pattern = specialPathParts[i]
@@ -1032,7 +1074,7 @@ func hyphenatedToTitleCase(in string) string {
 
 	title := cases.Title(language.English, cases.NoLower)
 
-	for _, word := range strings.Split(in, "-") {
+	for word := range strings.SplitSeq(in, "-") {
 		b.WriteString(title.String(word))
 	}
 
@@ -1044,7 +1086,7 @@ func hyphenatedToTitleCase(in string) string {
 type cleanedResponse struct {
 	Secret   *logical.Secret            `json:"secret,omitempty"`
 	Auth     *logical.Auth              `json:"auth,omitempty"`
-	Data     map[string]interface{}     `json:"data,omitempty"`
+	Data     map[string]any             `json:"data,omitempty"`
 	Redirect string                     `json:"redirect,omitempty"`
 	Warnings []string                   `json:"warnings,omitempty"`
 	WrapInfo *wrapping.ResponseWrapInfo `json:"wrap_info,omitempty"`
@@ -1090,7 +1132,7 @@ func (d *OASDocument) CreateOperationIDs(context string) {
 
 	for _, path := range paths {
 		pi := d.Paths[path]
-		for _, method := range []string{"get", "post", "delete"} {
+		for _, method := range []string{"get", "post", "delete", "patch"} {
 			var oasOperation *OASOperation
 			switch method {
 			case "get":
@@ -1099,6 +1141,8 @@ func (d *OASDocument) CreateOperationIDs(context string) {
 				oasOperation = pi.Post
 			case "delete":
 				oasOperation = pi.Delete
+			case "patch":
+				oasOperation = pi.Patch
 			}
 
 			if oasOperation == nil {

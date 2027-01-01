@@ -1,15 +1,23 @@
 package natsbackend
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/abstractnats"
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/accountserver"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/abstractnats"
+	"github.com/bonesofgiants/openbao-plugin-secrets-nats/pkg/accountserver"
 	nats "github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -627,5 +635,262 @@ func TestBackend_Operator_AccountServer_Status(t *testing.T) {
 				resp.Data["status"],
 			)
 		})
+	})
+}
+
+func TestBackend_Operator_AccountServer_Reconnect(t *testing.T) {
+	t.Run("changing servers reconnects", func(_t *testing.T) {
+		n := abstractnats.NewMock(_t)
+		t := testBackendWithNats(_t, n)
+		b := t.Backend.(*backend)
+
+		var connectedTo [][]string
+		b.NatsConnectionFunc = func(servers []string, o ...nats.Option) (abstractnats.NatsConnection, error) {
+			connectedTo = append(connectedTo, servers)
+			return n.ValidateConnection(servers, o...)
+		}
+
+		id := AccountServerId("op1")
+		SetupTestOperator(t, id.operatorId(), nil)
+
+		resp, err := WriteConfig(t, id, map[string]any{
+			"servers":         []string{"nats://broken:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		resp, err = WriteConfig(t, id, map[string]any{
+			"servers":  []string{"nats://working:4222"},
+			"sync_now": false,
+		})
+		RequireNoRespError(t, resp, err)
+
+		assert.Equal(t, [][]string{{"nats://broken:4222"}, {"nats://working:4222"}}, connectedTo)
+	})
+}
+
+func TestBackend_Operator_AccountServer_Close(t *testing.T) {
+	setup := func(_t *testing.T) (testContext, abstractnats.MockNatsConnection, accountServerId) {
+		n := abstractnats.NewMock(_t)
+		t := testBackendWithNats(_t, n)
+
+		id := AccountServerId("op1")
+		SetupTestOperator(t, id.operatorId(), nil)
+
+		resp, err := WriteConfig(t, id, map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+		})
+		RequireNoRespError(t, resp, err)
+
+		b := t.Backend.(*backend)
+		require.NotNil(t, b.accServerCache[id.op], "connection should be cached")
+
+		return t, n, id
+	}
+
+	assertClosed := func(t testContext, n abstractnats.MockNatsConnection, id accountServerId) {
+		n.AssertClosed()
+		b := t.Backend.(*backend)
+		assert.Nil(t, b.accServerCache[id.op], "connection should no longer be cached")
+	}
+
+	t.Run("suspending closes the connection", func(_t *testing.T) {
+		t, n, id := setup(_t)
+
+		resp, err := WriteConfig(t, id, map[string]any{
+			"suspend":  true,
+			"sync_now": false,
+		})
+		RequireNoRespError(t, resp, err)
+
+		assertClosed(t, n, id)
+	})
+
+	t.Run("deleting the account server closes the connection", func(_t *testing.T) {
+		t, n, id := setup(_t)
+
+		resp, err := DeleteConfig(t, id, nil)
+		RequireNoRespError(t, resp, err)
+
+		assertClosed(t, n, id)
+	})
+
+	t.Run("deleting the operator closes the connection", func(_t *testing.T) {
+		t, n, id := setup(_t)
+
+		resp, err := DeleteConfig(t, id.operatorId(), nil)
+		RequireNoRespError(t, resp, err)
+
+		assertClosed(t, n, id)
+	})
+}
+
+func TestBackend_Operator_AccountServer_ConnectionEvents(t *testing.T) {
+	n := abstractnats.NewMock(t)
+	tc := testBackendWithNats(t, n)
+	b := tc.Backend.(*backend)
+
+	connects := 0
+	var opts nats.Options
+	b.NatsConnectionFunc = func(servers []string, o ...nats.Option) (abstractnats.NatsConnection, error) {
+		connects++
+		opts = nats.GetDefaultOptions()
+		for _, opt := range o {
+			require.NoError(t, opt(&opts))
+		}
+		return n.ValidateConnection(servers, o...)
+	}
+
+	id := AccountServerId("op1")
+	SetupTestOperator(tc, id.operatorId(), nil)
+
+	resp, err := WriteConfig(tc, id, map[string]any{
+		"servers":         []string{"nats://localhost:4222"},
+		"sync_now":        false,
+		"disable_lookups": true,
+	})
+	RequireNoRespError(tc, resp, err)
+	require.Equal(t, 1, connects)
+	srv := b.accServerCache[id.op]
+	require.NotNil(t, srv)
+
+	// a disconnect is left to nats.go's own reconnect logic
+	opts.DisconnectedErrCB(nil, errors.New("connection reset"))
+	assert.Equal(t, 1, connects)
+	assert.Same(t, srv, b.accServerCache[id.op])
+
+	// a closed connection is forgotten without reconnecting from the handler
+	opts.ClosedCB(nil)
+	assert.Equal(t, 1, connects)
+	assert.Nil(t, b.accServerCache[id.op])
+
+	// the next use reconnects
+	_, err = b.startAccountServer(context.Background(), id, false)
+	require.NoError(t, err)
+	assert.Equal(t, 2, connects)
+	assert.NotNil(t, b.accServerCache[id.op])
+}
+
+func TestBackend_Operator_AccountServer_ConnectionOptions(t *testing.T) {
+	connectWith := func(t *testing.T, config map[string]any) nats.Options {
+		n := abstractnats.NewMock(t)
+		tc := testBackendWithNats(t, n)
+		b := tc.Backend.(*backend)
+
+		var opts nats.Options
+		b.NatsConnectionFunc = func(servers []string, o ...nats.Option) (abstractnats.NatsConnection, error) {
+			opts = nats.GetDefaultOptions()
+			for _, opt := range o {
+				require.NoError(t, opt(&opts))
+			}
+			return n.ValidateConnection(servers, o...)
+		}
+
+		id := AccountServerId("op1")
+		SetupTestOperator(tc, id.operatorId(), nil)
+
+		config["servers"] = []string{"nats://localhost:4222"}
+		config["sync_now"] = false
+		config["disable_lookups"] = true
+		resp, err := WriteConfig(tc, id, config)
+		RequireNoRespError(tc, resp, err)
+
+		return opts
+	}
+
+	t.Run("unset values keep the nats defaults", func(t *testing.T) {
+		opts := connectWith(t, map[string]any{})
+
+		defaults := nats.GetDefaultOptions()
+		assert.Equal(t, defaults.Timeout, opts.Timeout)
+		assert.Equal(t, defaults.ReconnectWait, opts.ReconnectWait)
+		assert.Equal(t, defaults.MaxReconnect, opts.MaxReconnect)
+	})
+
+	t.Run("set values are used", func(t *testing.T) {
+		opts := connectWith(t, map[string]any{
+			"connect_timeout": "5s",
+			"reconnect_wait":  "3s",
+			"max_reconnects":  -1,
+		})
+
+		assert.Equal(t, 5*time.Second, opts.Timeout)
+		assert.Equal(t, 3*time.Second, opts.ReconnectWait)
+		assert.Equal(t, -1, opts.MaxReconnect)
+	})
+}
+
+func testCaCertPem(t *testing.T) string {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test ca"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestBackend_Operator_AccountServer_TlsCaCert(t *testing.T) {
+	t.Run("invalid ca cert is rejected", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := AccountServerId("op1")
+		SetupTestOperator(t, id.operatorId(), nil)
+
+		resp, err := WriteConfig(t, id, map[string]any{
+			"servers":     []string{"nats://localhost:4222"},
+			"tls_ca_cert": "not a certificate",
+		})
+		require.NoError(t, err)
+		assert.ErrorContains(t, resp.Error(), "invalid tls_ca_cert")
+	})
+
+	t.Run("ca cert configures tls", func(_t *testing.T) {
+		n := abstractnats.NewMock(_t)
+		t := testBackendWithNats(_t, n)
+		b := t.Backend.(*backend)
+
+		var opts nats.Options
+		b.NatsConnectionFunc = func(servers []string, o ...nats.Option) (abstractnats.NatsConnection, error) {
+			opts = nats.GetDefaultOptions()
+			for _, opt := range o {
+				require.NoError(t, opt(&opts))
+			}
+			return n.ValidateConnection(servers, o...)
+		}
+
+		id := AccountServerId("op1")
+		SetupTestOperator(t, id.operatorId(), nil)
+
+		caCert := testCaCertPem(_t)
+		resp, err := WriteConfig(t, id, map[string]any{
+			"servers":         []string{"nats://localhost:4222"},
+			"sync_now":        false,
+			"disable_lookups": true,
+			"tls_ca_cert":     caCert,
+		})
+		RequireNoRespError(t, resp, err)
+
+		assert.True(t, opts.Secure)
+		require.NotNil(t, opts.TLSConfig)
+		assert.NotNil(t, opts.TLSConfig.RootCAs)
+
+		resp, err = ReadConfig(t, id)
+		RequireNoRespError(t, resp, err)
+		assert.Equal(t, caCert, resp.Data["tls_ca_cert"])
 	})
 }

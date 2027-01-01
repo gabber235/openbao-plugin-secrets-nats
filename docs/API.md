@@ -234,7 +234,7 @@ This endpoint configures global behavior for the NATS secrets engine.
 
 ### Request parameters
 
-- `implicit_revocations_enabled` `(bool: false)` - Whether revoking an OpenBao lease for `nats/creds/...` should create a NATS account revocation for the user's public key. This defaults to `false`, so ESO refreshes and other lease cleanup do not revoke the NATS user. Explicit revocations through `nats/revocations/...`, user `revoke_on_delete`, and `rotate-user` with `revoke=true` are unaffected.
+- `implicit_revocations_enabled` `(bool: false)` - Whether revoking an OpenBao lease for `nats/creds/...` or `nats/ephemeral-creds/...` should create a NATS account revocation for the user's public key. This defaults to `false`, so ESO refreshes and other lease cleanup do not revoke the NATS user. Explicit revocations through `nats/revocations/...`, user `revoke_on_delete`, and `rotate-user` with `revoke=true` are unaffected.
 
 ### Sample payload
 
@@ -506,10 +506,12 @@ This endpoint configures the account server for an operator.
   specified in seconds or as a Go duration format string, e.g. `"1h"`.
   If not set or set to 0, the default NATS value will be used.
 - `max_reconnects` `(int: 0)` - Maximum reconnects for the NATS connection.
-  If not set or set to 0, the default NATS value will be used.
+  If not set or set to 0, the default NATS value will be used. A negative value reconnects indefinitely.
 - `reconnect_wait` `(string: "")` - Reconnect wait for the NATS connection,
   specified in seconds or as a Go duration format string, e.g. `"1h"`.
   If not set or set to 0, the default NATS value will be used.
+- `tls_ca_cert` `(string: "")` - PEM encoded CA certificate(s) used to verify the NATS servers.
+  When set, the connection requires TLS. If not set, TLS is only used if the server URLs or the servers require it, verified against the system roots.
 - `client_name` `(string: "openbao")` - The connection name for the account server NATS client.
 - `disable_lookups` `(bool: false)` - Whether to disable responding to account lookup requests from the NATS cluster.
 - `disable_updates` `(bool: false)` - Whether to disable sending account updates to the NATS cluster.
@@ -566,6 +568,7 @@ $ curl \
 - `connect_timeout` `(int: <optional>)` - Connection timeout for the NATS connection in seconds.
 - `max_reconnects` `(int: <optional>)` - Maximum reconnects for the NATS connection.
 - `reconnect_wait` `(int: <optional>)` - Reconnect wait for the NATS connection in seconds.
+- `tls_ca_cert` `(string: <optional>)` - PEM encoded CA certificate(s) used to verify the NATS servers.
 - `client_name` `(string)` - The connection name for the account server NATS client.
 - `disable_lookups` `(bool: false)` - Whether responding to account lookup requests from the NATS cluster is disabled.
 - `disable_updates` `(bool: false)` - Whether sending account updates to the NATS cluster is disabled.
@@ -1026,7 +1029,9 @@ This endpoint deletes an account.
 > - account revocations
 > - users and ephemeral users
 
-Warning! Deleting an account will also delete all of the objects under the account:
+If an account server is configured for the operator, the account is first deleted from the NATS servers.
+If that delete fails, the account is not deleted. To delete it regardless, suspend the account server
+or set its `disable_deletes` parameter.
 
 | Method   | Path                                |
 | :------- | :---------------------------------- |
@@ -1447,7 +1452,9 @@ This endpoint create a user configuration under the specified operator and accou
 - `operator` `(string: <required>)` - The name of the operator. Included in the path.
 - `account` `(string: <required>)` - The name of the account. Included in the path.
 - `user` `(string: <required>)` - The name of the user. Included in the path.
-- `default_signing_key` `(string: "")` - Specify the name of an account signing key to use by default when generating credentials. If empty or not set, the user will be signed using the account's default signing key. This may be overridden by the creds `signing_key` parameter. The signing key need not exist when creating the user, but generating credentials will fail if the signing key doesn't exist.
+- `default_signing_key` `(string: "")` - Specify the name of an account signing key to use by default when generating credentials. If empty or not set, the user will be signed using the account's default signing key. The creds `signing_key` parameter may only select a different key if it is listed in `allowed_signing_keys`. The signing key need not exist when creating the user, but generating credentials will fail if the signing key doesn't exist.
+- `allowed_signing_keys` `(array: [])` - Names of account signing keys that callers may select with the creds `signing_key` parameter, in addition to the default signing key.
+  A requested signing key that is neither the default nor in this list is rejected, so that callers who can generate credentials cannot pick a key with broader permissions.
 - `creds_max_ttl` `(string: "")` - The maximum TTL for generated credentials, specified in seconds or as a Go duration format string, e.g. `"1h"`.
   If not set or 0, the [system default](https://openbao.org/docs/configuration/#max_lease_ttl) will be used.
 - `creds_default_ttl` `(string: "")` - The default TTL for generated credentials, specified in seconds or as a Go duration format string, e.g. `"1h"`.
@@ -1515,6 +1522,7 @@ $ curl \
 ### Response parameters
 
 - `default_signing_key` `(string: <optional>)` - The name of the specified account signing key used by default when generating credentials.
+- `allowed_signing_keys` `(array: <optional>)` - The names of account signing keys that callers may select when generating credentials.
 - `creds_max_ttl` `(int: <optional>)` - The maximum TTL for generated credentials in seconds.
 - `creds_default_ttl` `(int: <optional>)` - The default TTL for generated credentials in seconds.
 - `revoke_on_delete` `(bool: <optional>)` - Whether this user's identity key will be added to the account revocation list upon deletion.
@@ -1665,7 +1673,9 @@ by ensuring that user identity keys are never reused.
 - `operator` `(string: <required>)` - The name of the operator. Included in the path.
 - `account` `(string: <required>)` - The name of the account. Included in the path.
 - `user` `(string: <required>)` - The name of the ephemeral user. Included in the path.
-- `default_signing_key` `(string: "")` - Specify the name of an account signing key to use by default when generating credentials. If empty or not set, the user will be signed using the account's default signing key. This may be overridden by the creds `signing_key` parameter. The signing key need not exist when creating the user, but generating credentials will fail if the signing key doesn't exist.
+- `default_signing_key` `(string: "")` - Specify the name of an account signing key to use by default when generating credentials. If empty or not set, the user will be signed using the account's default signing key. The creds `signing_key` parameter may only select a different key if it is listed in `allowed_signing_keys`. The signing key need not exist when creating the user, but generating credentials will fail if the signing key doesn't exist.
+- `allowed_signing_keys` `(array: [])` - Names of account signing keys that callers may select with the creds `signing_key` parameter, in addition to the default signing key.
+  A requested signing key that is neither the default nor in this list is rejected, so that callers who can generate credentials cannot pick a key with broader permissions.
 - `creds_max_ttl` `(string: "")` - The maximum TTL for generated credentials, specified in seconds or as a Go duration format string, e.g. `"1h"`.
   If not set or 0, the [system default](https://openbao.org/docs/configuration/#max_lease_ttl) will be used.
 - `creds_default_ttl` `(string: "")` - The default TTL for generated credentials, specified in seconds or as a Go duration format string, e.g. `"1h"`.
@@ -1729,6 +1739,7 @@ $ curl \
 ### Response parameters
 
 - `default_signing_key` `(string: <optional>)` - The name of the specified account signing key used by default when generating credentials.
+- `allowed_signing_keys` `(array: <optional>)` - The names of account signing keys that callers may select when generating credentials.
 - `creds_max_ttl` `(int: <optional>)` - The maximum TTL for generated credentials in seconds.
 - `creds_default_ttl` `(int: <optional>)` - The default TTL for generated credentials in seconds.
 - `claims` `(map: <optional>)` - Default claims used in the credentials issued for this ephemeral user.
@@ -1834,10 +1845,11 @@ This endpoint generates credentials for a user.
 - `signing_key` `(string: "")` - Specify the name of an account signing key to use when signing these credentials. 
   If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key.
   If the signing key does not exist, an error will be raised.
+  A signing key other than that default must be listed in the user's `allowed_signing_keys`, otherwise an error will be raised.
 - `ttl` `(string: "")` - Specify the TTL of the generated credentials,
   specified in seconds or as a Go duration format string, e.g. `"1h"`.
-  If empty or not set, the ttl of the generated credentials will be based on the user's `creds_default_ttl` value.
-  This value will be clamped by the `creds_max_ttl` or the system's max TTL.
+  If empty, not set, or not positive, the ttl of the generated credentials will be based on the user's `creds_default_ttl` value, falling back to the system default lease TTL.
+  This value will be clamped by the `creds_max_ttl` or the system's max TTL. Credentials always expire.
 - `not_before` `(string|int: "")` - Specify a Unix timestamp or valid RFC3339 timestamp to use as the `nbf` time of the generated creds.
   The TTL of the creds is always calculated from the current time, not from the `not_before` time.
 - `tags` `(array: [])` - Additional tags to add to the user claims.
@@ -1904,10 +1916,11 @@ This endpoint generates credentials for an ephemeral user with the provided sess
 - `signing_key` `(string: "")` - Specify the name of an account signing key to use when signing these credentials.
   If empty or not set, the signing key will be the first non-empty value from the user's `default_signing_key`, account's `default_signing_key`, or the account identity key.
   If the signing key does not exist, an error will be raised.
+  A signing key other than that default must be listed in the user's `allowed_signing_keys`, otherwise an error will be raised.
 - `ttl` `(string: "")` - Specify the TTL of the generated credentials,
   specified in seconds or as a Go duration format string, e.g. `"1h"`.
-  If empty or not set, the ttl of the generated credentials will be based on the user's `creds_default_ttl` value.
-  This value will be clamped by the `creds_max_ttl` or the system's max TTL.
+  If empty, not set, or not positive, the ttl of the generated credentials will be based on the user's `creds_default_ttl` value, falling back to the system default lease TTL.
+  This value will be clamped by the `creds_max_ttl` or the system's max TTL. Credentials always expire.
 - `not_before` `(string|int: "")` - Specify a Unix timestamp or valid RFC3339 timestamp to use as the `nbf` time of the generated creds.
   The TTL of the creds is always calculated from the current time, not from the `not_before` time.
 - `tags` `(array: [])` - Additional tags to add to the user claims.

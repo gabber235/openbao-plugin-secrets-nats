@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/gabber235/openbao-plugin-secrets-nats/pkg/shimtx"
 	"github.com/nats-io/jwt/v2"
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
@@ -111,7 +110,7 @@ func pathRotate(b *backend) []*framework.Path {
 }
 
 func (b *backend) pathRotateOperator(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +133,9 @@ func (b *backend) pathRotateOperator(ctx context.Context, req *logical.Request, 
 
 	// write a new nkey
 	nkey, err := NewOperatorNKey(id)
+	if err != nil {
+		return nil, err
+	}
 	err = storeInStorage(ctx, req.Storage, nkey.nkeyPath(), nkey)
 	if err != nil {
 		return nil, err
@@ -192,7 +194,7 @@ func (b *backend) pathRotateOperator(ctx context.Context, req *logical.Request, 
 }
 
 func (b *backend) pathRotateOperatorSigningKey(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +217,9 @@ func (b *backend) pathRotateOperatorSigningKey(ctx context.Context, req *logical
 
 	// write a new nkey
 	nkey, err := NewOperatorNKey(id)
+	if err != nil {
+		return nil, err
+	}
 	err = storeInStorage(ctx, req.Storage, nkey.nkeyPath(), nkey)
 	if err != nil {
 		return nil, err
@@ -274,7 +279,7 @@ func (b *backend) pathRotateOperatorSigningKey(ctx context.Context, req *logical
 }
 
 func (b *backend) pathRotateAccount(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +302,9 @@ func (b *backend) pathRotateAccount(ctx context.Context, req *logical.Request, d
 
 	// write a new nkey
 	nkey, err := NewAccountNKey(id)
+	if err != nil {
+		return nil, err
+	}
 	err = storeInStorage(ctx, req.Storage, nkey.nkeyPath(), nkey)
 	if err != nil {
 		return nil, err
@@ -328,7 +336,7 @@ func (b *backend) pathRotateAccount(ctx context.Context, req *logical.Request, d
 }
 
 func (b *backend) pathRotateAccountSigningKey(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -346,6 +354,9 @@ func (b *backend) pathRotateAccountSigningKey(ctx context.Context, req *logical.
 
 	// write a new nkey
 	nkey, err := NewAccountNKey(id)
+	if err != nil {
+		return nil, err
+	}
 	err = storeInStorage(ctx, req.Storage, nkey.nkeyPath(), nkey)
 	if err != nil {
 		return nil, err
@@ -376,7 +387,7 @@ func (b *backend) pathRotateAccountSigningKey(ctx context.Context, req *logical.
 }
 
 func (b *backend) pathUserKeyRotate(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	txRollback, err := shimtx.StartTxStorageWithShim(ctx, req)
+	txRollback, err := b.beginTx(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -394,6 +405,7 @@ func (b *backend) pathUserKeyRotate(ctx context.Context, req *logical.Request, d
 	revoke := d.Get("revoke").(bool)
 
 	resp := &logical.Response{}
+	accDirty := false
 
 	if revoke {
 		revokeTtl := max(user.CredsMaxTtl, b.System().MaxLeaseTTL())
@@ -416,6 +428,8 @@ func (b *backend) pathUserKeyRotate(ctx context.Context, req *logical.Request, d
 			for _, v := range warnings {
 				resp.AddWarning(fmt.Sprintf("while reissuing jwt for account %q: %s", id.acc, v))
 			}
+
+			accDirty = true
 		} else {
 			b.Logger().Warn("rotate-user: unexpected null account", "operator", id.op, "account", id.acc, "user", id.user)
 		}
@@ -423,6 +437,9 @@ func (b *backend) pathUserKeyRotate(ctx context.Context, req *logical.Request, d
 
 	// write a new nkey
 	nkey, err := NewUserNKey(id)
+	if err != nil {
+		return nil, err
+	}
 	err = storeInStorage(ctx, req.Storage, nkey.nkeyPath(), nkey)
 	if err != nil {
 		return nil, err
@@ -430,6 +447,14 @@ func (b *backend) pathUserKeyRotate(ctx context.Context, req *logical.Request, d
 
 	if err := logical.EndTxStorage(ctx, req); err != nil {
 		return nil, err
+	}
+
+	if accDirty {
+		err = b.syncAccountUpdate(ctx, id.accountId())
+		if err != nil {
+			b.Logger().Warn("failed to sync account", "operator", id.op, "account", id.acc, "error", err)
+			resp.AddWarning(fmt.Sprintf("unable to sync jwt for account %q: %s", id.acc, err))
+		}
 	}
 
 	return resp, nil

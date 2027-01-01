@@ -289,7 +289,7 @@ func TestBackend_EphemeralCreds_Ttl(t *testing.T) {
 			claims, err := jwt.DecodeUserClaims(userJwt.(string))
 			require.NoError(t, err)
 
-			expectedExpiry := time.Now().Add(t.Backend.System().MaxLeaseTTL()).Unix()
+			expectedExpiry := time.Now().Add(t.Backend.System().DefaultLeaseTTL()).Unix()
 			assert.Equal(t, expectedExpiry, claims.Expires)
 			assert.Equal(t, expectedExpiry, expiresAt)
 		})
@@ -318,6 +318,54 @@ func TestBackend_EphemeralCreds_Ttl(t *testing.T) {
 			expectedExpiry := time.Now().Add(10 * time.Minute).Unix()
 			assert.Equal(t, expectedExpiry, claims.Expires)
 			assert.Equal(t, expectedExpiry, expiresAt)
+		})
+	})
+
+	t.Run("zero ttl parameter falls back to the default", func(t *testing.T) {
+		synctest.Test(t, func(_t *testing.T) {
+			t := testBackend(_t)
+
+			id := EphemeralUserId("op1", "acc1", "user1")
+			SetupTestUser(t, id, map[string]any{
+				"creds_default_ttl": "10m",
+			})
+
+			resp, err := ReadEphemeralCreds(t, id, "test", map[string]any{
+				"ttl": 0,
+			})
+			RequireNoRespError(t, resp, err)
+
+			claims, err := jwt.DecodeUserClaims(resp.Data["jwt"].(string))
+			require.NoError(t, err)
+
+			expectedExpiry := time.Now().Add(10 * time.Minute).Unix()
+			assert.Equal(t, expectedExpiry, claims.Expires)
+			assert.Equal(t, expectedExpiry, resp.Data["expires_at"])
+			assert.Equal(t, 10*time.Minute, resp.Secret.TTL)
+		})
+	})
+
+	t.Run("zero ttl parameter is capped by max ttl", func(t *testing.T) {
+		synctest.Test(t, func(_t *testing.T) {
+			t := testBackend(_t)
+
+			id := EphemeralUserId("op1", "acc1", "user1")
+			SetupTestUser(t, id, map[string]any{
+				"creds_max_ttl": "1m",
+			})
+
+			resp, err := ReadEphemeralCreds(t, id, "test", map[string]any{
+				"ttl": 0,
+			})
+			RequireNoRespError(t, resp, err)
+
+			claims, err := jwt.DecodeUserClaims(resp.Data["jwt"].(string))
+			require.NoError(t, err)
+
+			expectedExpiry := time.Now().Add(1 * time.Minute).Unix()
+			assert.Equal(t, expectedExpiry, claims.Expires)
+			assert.Equal(t, 1*time.Minute, resp.Secret.TTL)
+			assert.NotEmpty(t, resp.Warnings)
 		})
 	})
 }
@@ -395,7 +443,8 @@ func TestBackend_EphemeralCreds_SigningKeys(t *testing.T) {
 		RequireNoRespError(t, resp, err)
 
 		SetupTestUser(t, id, map[string]any{
-			"default_signing_key": "sk1",
+			"default_signing_key":  "sk1",
+			"allowed_signing_keys": []string{"sk2"},
 		})
 
 		resp, err = ReadEphemeralCreds(t, id, "s1", map[string]any{
@@ -409,11 +458,39 @@ func TestBackend_EphemeralCreds_SigningKeys(t *testing.T) {
 		accountKey := ReadPublicKey(t, id.accountId().signingKeyId("sk2"))
 		assert.Equal(t, accountKey, userClaims.Issuer)
 	})
+	t.Run("direct not in allowed signing keys fails", func(_t *testing.T) {
+		t := testBackend(_t)
+
+		id := EphemeralUserId("op1", "acc1", "user1")
+		SetupTestAccount(t, id.accountId(), nil)
+		resp, err := WriteConfig(t, id.accountId().signingKeyId("sk1"), nil)
+		RequireNoRespError(t, resp, err)
+		resp, err = WriteConfig(t, id.accountId().signingKeyId("sk2"), nil)
+		RequireNoRespError(t, resp, err)
+
+		SetupTestUser(t, id, map[string]any{
+			"default_signing_key": "sk1",
+		})
+
+		resp, err = ReadEphemeralCreds(t, id, "s1", map[string]any{
+			"signing_key": "sk2",
+		})
+		require.NoError(t, err)
+		assert.ErrorContains(t, resp.Error(), "signing key \"sk2\" is not allowed")
+
+		// requesting the default key explicitly is always allowed
+		resp, err = ReadEphemeralCreds(t, id, "s1", map[string]any{
+			"signing_key": "sk1",
+		})
+		RequireNoRespError(t, resp, err)
+	})
 	t.Run("non-existent direct fails", func(_t *testing.T) {
 		t := testBackend(_t)
 
 		id := EphemeralUserId("op1", "acc1", "user1")
-		SetupTestUser(t, id, nil)
+		SetupTestUser(t, id, map[string]any{
+			"allowed_signing_keys": []string{"sk1"},
+		})
 
 		resp, err := ReadEphemeralCreds(t, id, "s1", map[string]any{
 			"signing_key": "sk1",

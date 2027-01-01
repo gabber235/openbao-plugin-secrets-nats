@@ -319,7 +319,7 @@ func (b *backend) enrichOperatorClaims(ctx context.Context, s logical.Storage, i
 	// add signing keys
 	var signingKeys jwt.StringList
 	if claims.Operator.SigningKeys != nil {
-		signingKeys = make(jwt.StringList, 0, len(claims.Operator.SigningKeys))
+		signingKeys = make(jwt.StringList, len(claims.Operator.SigningKeys))
 		copy(signingKeys, claims.Operator.SigningKeys)
 	} else {
 		signingKeys = jwt.StringList{}
@@ -366,6 +366,7 @@ func encodeOperatorJwt(signingKey nkeys.KeyPair, claims *jwt.OperatorClaims) *jw
 	}
 
 	res.jwt = jwt
+	res.issuer = claims.Issuer
 
 	return res
 }
@@ -706,6 +707,7 @@ func encodeAccountJwt(signingKey nkeys.KeyPair, claims *jwt.AccountClaims) *jwtR
 	}
 
 	res.jwt = jwt
+	res.issuer = claims.Issuer
 
 	return res
 }
